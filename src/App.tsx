@@ -1,0 +1,1037 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { jsPDF } from 'jspdf';
+import {
+  Download,
+  Moon,
+  RefreshCw,
+  RotateCw,
+  Sun,
+} from 'lucide-react';
+import { DrawerModal, type DrawerMode } from './components/DrawerModal';
+import { LabelPreview } from './components/LabelPreview';
+import { ZplEditor } from './components/ZplEditor';
+import { formatZpl, parseZplStream } from './zpl/parser';
+import { renderParsedLabel } from './zpl/renderer';
+import { drawDataUrlToCanvas, renderZplWithZebrash } from './zpl/zebrashEngine';
+import { LABEL_PRESETS, ZPL_TEMPLATES } from './zpl/templates';
+import {
+  fromInches,
+  toDots,
+  toInches,
+  toMm,
+  type Dpmm,
+  type LabelConfig,
+  type Rotation,
+  type SavedDraft,
+  type Unit,
+  type ZplTemplate,
+  type ZplWarning,
+} from './zpl/types';
+
+const STORAGE_ZPL_KEY = 'zpl_studio_current_zpl_v1';
+const STORAGE_CONFIG_KEY = 'zpl_studio_config_v1';
+const STORAGE_DRAFTS_KEY = 'zpl_studio_drafts_v1';
+const STORAGE_THEME_KEY = 'zpl_studio_theme_v1';
+
+const DEFAULT_TEMPLATE = ZPL_TEMPLATES[0];
+
+const DEFAULT_CONFIG: LabelConfig = {
+  dpmm: DEFAULT_TEMPLATE.dpmm,
+  width: DEFAULT_TEMPLATE.width,
+  height: DEFAULT_TEMPLATE.height,
+  unit: DEFAULT_TEMPLATE.unit,
+  rotation: 0,
+  labelIndex: 0,
+  engine: 'local',
+  viewMode: 'single',
+};
+
+function loadInitialZpl(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_ZPL_KEY);
+    if (saved !== null) return saved;
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_TEMPLATE.zpl;
+}
+
+function loadInitialConfig(): LabelConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LabelConfig>;
+      return {
+        ...DEFAULT_CONFIG,
+        ...parsed,
+        labelIndex: 0,
+      };
+    }
+  } catch {
+    // Ignore malformed config
+  }
+  return DEFAULT_CONFIG;
+}
+
+function loadInitialDrafts(): SavedDraft[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_DRAFTS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as SavedDraft[];
+    }
+  } catch {
+    // Ignore malformed drafts
+  }
+  return [];
+}
+
+export default function App() {
+  const [zpl, setZpl] = useState<string>(loadInitialZpl);
+  const [config, setConfig] = useState<LabelConfig>(loadInitialConfig);
+  const [drafts, setDrafts] = useState<SavedDraft[]>(loadInitialDrafts);
+  const [drawerMode, setDrawerMode] = useState<DrawerMode>(null);
+  const [mobileTab, setMobileTab] = useState<'editor' | 'preview'>('preview');
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_THEME_KEY);
+      if (saved === 'dark') return true;
+      if (saved === 'light') return false;
+    } catch {
+      // Ignore
+    }
+    return false;
+  });
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderSeqRef = useRef<number>(0);
+  const [localWarnings, setLocalWarnings] = useState<ZplWarning[]>([]);
+  const [fieldCount, setFieldCount] = useState<number>(0);
+  const [zebrashPages, setZebrashPages] = useState<string[]>([]);
+  const [localInitializing, setLocalInitializing] = useState<boolean>(true);
+
+  // Labelary API state
+  const [labelaryImageUrl, setLabelaryImageUrl] = useState<string | null>(null);
+  const [labelaryPages, setLabelaryPages] = useState<(string | null)[]>([]);
+  const labelaryUrlsRef = useRef<string[]>([]);
+  const [labelaryTotalLabels, setLabelaryTotalLabels] = useState<number>(1);
+  const [labelaryLoading, setLabelaryLoading] = useState<boolean>(false);
+  const [labelaryError, setLabelaryError] = useState<string | null>(null);
+  const [renderTrigger, setRenderTrigger] = useState<number>(0);
+
+  // Sync dark mode class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, darkMode ? 'dark' : 'light');
+    } catch {
+      // Ignore
+    }
+  }, [darkMode]);
+
+  // Persist ZPL & config
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ZPL_KEY, zpl);
+    } catch {
+      // Ignore quota errors
+    }
+  }, [zpl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // Ignore
+    }
+  }, [config]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_DRAFTS_KEY, JSON.stringify(drafts));
+    } catch {
+      // Ignore
+    }
+  }, [drafts]);
+
+  // Parse ZPL stream locally for instant field counts, warnings, and canvas fallback
+  const parsedLabels = useMemo(() => parseZplStream(zpl), [zpl]);
+
+  const widthMm = useMemo(() => toMm(config.width, config.unit), [config.width, config.unit]);
+  const heightMm = useMemo(() => toMm(config.height, config.unit), [config.height, config.unit]);
+
+  const widthDots = useMemo(
+    () => toDots(config.width, config.unit, config.dpmm),
+    [config.width, config.unit, config.dpmm]
+  );
+  const heightDots = useMemo(
+    () => toDots(config.height, config.unit, config.dpmm),
+    [config.height, config.unit, config.dpmm]
+  );
+
+  const totalLabels =
+    config.engine === 'labelary'
+      ? Math.max(1, labelaryTotalLabels)
+      : Math.max(1, zebrashPages.length || parsedLabels.length);
+
+  // Clamp labelIndex if totalLabels shrinks
+  useEffect(() => {
+    if (config.labelIndex >= totalLabels) {
+      setConfig((prev) => ({ ...prev, labelIndex: Math.max(0, totalLabels - 1) }));
+    }
+  }, [totalLabels, config.labelIndex]);
+
+  // Update live field counts & ZPL lint diagnostics from parser
+  useEffect(() => {
+    const label = parsedLabels[Math.min(config.labelIndex, Math.max(0, parsedLabels.length - 1))];
+    if (!label) {
+      setLocalWarnings([]);
+      setFieldCount(0);
+      return;
+    }
+    setLocalWarnings(label.warnings);
+    setFieldCount(label.fields.length);
+  }, [parsedLabels, config.labelIndex]);
+
+  // Local engine: render via zpl-renderer-js (Zebrash WASM), with automatic canvas fallback
+  useEffect(() => {
+    if (config.engine !== 'local') return;
+    if (!zpl.trim()) {
+      setZebrashPages([]);
+      setLocalInitializing(false);
+      return;
+    }
+
+    const seq = ++renderSeqRef.current;
+    const timer = setTimeout(async () => {
+      try {
+        const pages = await renderZplWithZebrash(zpl, widthMm, heightMm, config.dpmm);
+        if (seq !== renderSeqRef.current) return;
+        setLocalInitializing(false);
+
+        if (pages.length > 0) {
+          setZebrashPages(pages);
+          const safeIdx = Math.min(config.labelIndex, pages.length - 1);
+          if (canvasRef.current) {
+            await drawDataUrlToCanvas(canvasRef.current, pages[safeIdx], config.rotation);
+          }
+          return;
+        }
+      } catch {
+        if (seq !== renderSeqRef.current) return;
+        setLocalInitializing(false);
+      }
+
+      // Fallback to built-in Canvas renderer if WASM fails or returns empty
+      if (parsedLabels.length > 0) {
+        const offscreen = document.createElement('canvas');
+        const fallbackUrls = parsedLabels.map((lbl) => {
+          renderParsedLabel(offscreen, lbl, widthDots, heightDots, 0);
+          return offscreen.toDataURL('image/png');
+        });
+        setZebrashPages(fallbackUrls);
+        const safeIdx = Math.min(config.labelIndex, fallbackUrls.length - 1);
+        if (canvasRef.current) {
+          await drawDataUrlToCanvas(canvasRef.current, fallbackUrls[safeIdx], config.rotation);
+        }
+      }
+    }, 80);
+
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [
+    config.engine,
+    config.dpmm,
+    widthMm,
+    heightMm,
+    zpl,
+    renderTrigger,
+    parsedLabels,
+    widthDots,
+    heightDots,
+    config.labelIndex,
+    config.rotation,
+  ]);
+
+  // Instant redraw on rotation, page switch, or viewMode switch when Zebrash pages are already cached
+  useEffect(() => {
+    if (config.engine !== 'local') return;
+    if (zebrashPages.length === 0 || !canvasRef.current) return;
+    const safeIdx = Math.min(config.labelIndex, zebrashPages.length - 1);
+    drawDataUrlToCanvas(canvasRef.current, zebrashPages[safeIdx], config.rotation).catch(() => {
+      // Ignore transient image decode cancellations
+    });
+  }, [config.engine, config.labelIndex, config.rotation, config.viewMode, zebrashPages]);
+
+  const revokeAllLabelaryUrls = useCallback(() => {
+    for (const url of labelaryUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    labelaryUrlsRef.current = [];
+  }, []);
+
+  // Labelary API render (debounced 450ms; supports single page & sequential all-pages list mode)
+  useEffect(() => {
+    if (config.engine !== 'labelary') return;
+    if (!zpl.trim()) {
+      revokeAllLabelaryUrls();
+      setLabelaryImageUrl(null);
+      setLabelaryPages([]);
+      setLabelaryError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setLabelaryLoading(true);
+      setLabelaryError(null);
+      revokeAllLabelaryUrls();
+
+      const fetchLabelaryPage = async (pageIndex: number) => {
+        const res = await fetch('/api/render-labelary', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            zpl,
+            dpmm: config.dpmm,
+            widthIn: toInches(config.width, config.unit),
+            heightIn: toInches(config.height, config.unit),
+            index: pageIndex,
+            rotation: config.rotation,
+            format: 'png',
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const data = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(data?.error || `Erro HTTP ${res.status}`);
+        }
+
+        const totalHeader = res.headers.get('X-Total-Count');
+        const count =
+          totalHeader && /^\d+$/.test(totalHeader)
+            ? Math.max(1, parseInt(totalHeader, 10))
+            : Math.max(1, parsedLabels.length);
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        labelaryUrlsRef.current.push(objectUrl);
+        return { objectUrl, count };
+      };
+
+      try {
+        const firstIdx = config.viewMode === 'list' ? 0 : config.labelIndex;
+        const first = await fetchLabelaryPage(firstIdx);
+        if (controller.signal.aborted) return;
+
+        setLabelaryTotalLabels(first.count);
+        setLabelaryImageUrl(first.objectUrl);
+
+        const pagesBuffer: (string | null)[] = Array.from({ length: first.count }, () => null);
+        pagesBuffer[firstIdx] = first.objectUrl;
+        setLabelaryPages([...pagesBuffer]);
+        setLabelaryLoading(false);
+
+        if (config.viewMode === 'list' && first.count > 1) {
+          const maxPages = Math.min(first.count, 25);
+          for (let i = 1; i < maxPages; i++) {
+            if (controller.signal.aborted) return;
+            await new Promise((r) => setTimeout(r, 220));
+            if (controller.signal.aborted) return;
+            const nextPage = await fetchLabelaryPage(i);
+            if (controller.signal.aborted) return;
+            pagesBuffer[i] = nextPage.objectUrl;
+            setLabelaryPages([...pagesBuffer]);
+          }
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') return;
+        setLabelaryError(
+          err instanceof Error ? err.message : 'Falha ao conectar à API Labelary.'
+        );
+        setLabelaryLoading(false);
+      }
+    }, 450);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    config.engine,
+    config.dpmm,
+    config.width,
+    config.height,
+    config.unit,
+    config.labelIndex,
+    config.rotation,
+    config.viewMode,
+    zpl,
+    renderTrigger,
+    parsedLabels.length,
+    revokeAllLabelaryUrls,
+  ]);
+
+  // Clean up object URLs on unmount
+  useEffect(() => {
+    return () => {
+      revokeAllLabelaryUrls();
+    };
+  }, [revokeAllLabelaryUrls]);
+
+  const handleUnitChange = (nextUnit: Unit) => {
+    setConfig((prev) => {
+      const wIn = toInches(prev.width, prev.unit);
+      const hIn = toInches(prev.height, prev.unit);
+      return {
+        ...prev,
+        unit: nextUnit,
+        width: fromInches(wIn, nextUnit),
+        height: fromInches(hIn, nextUnit),
+      };
+    });
+  };
+
+  const handlePresetChange = (presetId: string) => {
+    const preset = LABEL_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setConfig((prev) => ({
+      ...prev,
+      width: preset.width,
+      height: preset.height,
+      unit: preset.unit,
+      dpmm: preset.dpmm,
+    }));
+  };
+
+  const handleRotate = () => {
+    setConfig((prev) => ({
+      ...prev,
+      rotation: ((prev.rotation + 90) % 360) as Rotation,
+    }));
+  };
+
+  const handleSelectTemplate = (tpl: ZplTemplate) => {
+    setZpl(tpl.zpl);
+    setConfig((prev) => ({
+      ...prev,
+      width: tpl.width,
+      height: tpl.height,
+      unit: tpl.unit,
+      dpmm: tpl.dpmm,
+      labelIndex: 0,
+      rotation: 0,
+    }));
+  };
+
+  const handleInsertSnippet = (snippet: string) => {
+    setZpl((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) {
+        return snippet.includes('^XA') ? snippet : `^XA\n${snippet}\n^XZ`;
+      }
+      const lastXz = prev.toUpperCase().lastIndexOf('^XZ');
+      if (lastXz !== -1 && !snippet.includes('^XA')) {
+        return `${prev.slice(0, lastXz).trimEnd()}\n${snippet}\n${prev.slice(lastXz)}`;
+      }
+      return `${prev.trimEnd()}\n${snippet}`;
+    });
+  };
+
+  const handleSaveDraft = (name: string) => {
+    const newDraft: SavedDraft = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      updatedAt: Date.now(),
+      zpl,
+      width: config.width,
+      height: config.height,
+      unit: config.unit,
+      dpmm: config.dpmm,
+    };
+    setDrafts((prev) => [newDraft, ...prev]);
+  };
+
+  const handleLoadDraft = (draft: SavedDraft) => {
+    setZpl(draft.zpl);
+    setConfig((prev) => ({
+      ...prev,
+      width: draft.width,
+      height: draft.height,
+      unit: draft.unit,
+      dpmm: draft.dpmm,
+      labelIndex: 0,
+    }));
+  };
+
+  const handleDeleteDraft = (id: string) => {
+    setDrafts((prev) => prev.filter((d) => d.id !== id));
+  };
+
+  const getExportPngBlob = useCallback(async (): Promise<Blob | null> => {
+    if (config.engine === 'labelary' && labelaryImageUrl) {
+      const res = await fetch(labelaryImageUrl);
+      return await res.blob();
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  }, [config.engine, labelaryImageUrl]);
+
+  const getPagePngBlob = useCallback(
+    async (pageIndex: number): Promise<Blob | null> => {
+      if (config.engine === 'labelary') {
+        const src = labelaryPages[pageIndex] ?? (pageIndex === config.labelIndex ? labelaryImageUrl : null);
+        if (!src) return null;
+        const res = await fetch(src);
+        return await res.blob();
+      }
+      const dataUrl = zebrashPages[pageIndex];
+      if (!dataUrl) {
+        const canvas = canvasRef.current;
+        if (!canvas) return null;
+        return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      }
+      const offscreen = document.createElement('canvas');
+      await drawDataUrlToCanvas(offscreen, dataUrl, config.rotation);
+      return await new Promise<Blob | null>((resolve) => offscreen.toBlob(resolve, 'image/png'));
+    },
+    [config.engine, config.labelIndex, config.rotation, labelaryImageUrl, labelaryPages, zebrashPages]
+  );
+
+  const handleDownloadPagePng = async (pageIndex: number) => {
+    if (!zpl.trim()) return;
+    const blob = await getPagePngBlob(pageIndex);
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `etiqueta-zpl-${config.width}x${config.height}${config.unit}-${pageIndex + 1}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleDownloadPng = async () => {
+    await handleDownloadPagePng(config.labelIndex);
+  };
+
+  const handleCopyImage = async (): Promise<boolean> => {
+    try {
+      const blob = await getExportPngBlob();
+      if (!blob || !navigator.clipboard || typeof ClipboardItem === 'undefined') return false;
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!zpl.trim()) return;
+
+    if (config.engine === 'labelary') {
+      try {
+        const res = await fetch('/api/render-labelary', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            zpl,
+            dpmm: config.dpmm,
+            widthIn: toInches(config.width, config.unit),
+            heightIn: toInches(config.height, config.unit),
+            index: config.labelIndex,
+            rotation: config.rotation,
+            format: 'pdf',
+          }),
+        });
+        if (res.ok) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `etiqueta-zpl-${config.width}x${config.height}${config.unit}.pdf`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          return;
+        }
+      } catch {
+        // Fallback to local jsPDF below
+      }
+    }
+
+    const isSwapped = config.rotation === 90 || config.rotation === 270;
+    const pageW = isSwapped
+      ? toMm(config.height, config.unit)
+      : toMm(config.width, config.unit);
+    const pageH = isSwapped
+      ? toMm(config.width, config.unit)
+      : toMm(config.height, config.unit);
+
+    const doc = new jsPDF({
+      orientation: pageW > pageH ? 'landscape' : 'portrait',
+      unit: 'mm',
+      format: [pageW, pageH],
+    });
+
+    const offscreen = document.createElement('canvas');
+
+    if (zebrashPages.length > 0) {
+      for (let idx = 0; idx < zebrashPages.length; idx++) {
+        if (idx > 0) {
+          doc.addPage([pageW, pageH], pageW > pageH ? 'landscape' : 'portrait');
+        }
+        await drawDataUrlToCanvas(offscreen, zebrashPages[idx], config.rotation);
+        const dataUrl = offscreen.toDataURL('image/png');
+        doc.addImage(dataUrl, 'PNG', 0, 0, pageW, pageH);
+      }
+    } else {
+      const labelsToExport = parsedLabels.length > 0 ? parsedLabels : [];
+      labelsToExport.forEach((lbl, idx) => {
+        if (idx > 0) {
+          doc.addPage([pageW, pageH], pageW > pageH ? 'landscape' : 'portrait');
+        }
+        renderParsedLabel(offscreen, lbl, widthDots, heightDots, config.rotation);
+        const dataUrl = offscreen.toDataURL('image/png');
+        doc.addImage(dataUrl, 'PNG', 0, 0, pageW, pageH);
+      });
+    }
+
+    doc.save(`etiqueta-zpl-${config.width}x${config.height}${config.unit}.pdf`);
+  };
+
+  const handlePrintLabel = async () => {
+    if (!zpl.trim()) return;
+
+    const indicesToPrint =
+      config.viewMode === 'list' && totalLabels > 1
+        ? Array.from({ length: totalLabels }, (_, idx) => idx)
+        : [config.labelIndex];
+
+    const blobs: Blob[] = [];
+    for (const idx of indicesToPrint) {
+      const b = await getPagePngBlob(idx);
+      if (b) blobs.push(b);
+    }
+    if (blobs.length === 0) return;
+
+    const imgUrls = blobs.map((b) => URL.createObjectURL(b));
+    const isSwapped = config.rotation === 90 || config.rotation === 270;
+    const pageW = isSwapped
+      ? toMm(config.height, config.unit)
+      : toMm(config.width, config.unit);
+    const pageH = isSwapped
+      ? toMm(config.width, config.unit)
+      : toMm(config.height, config.unit);
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      iframe.remove();
+      imgUrls.forEach((u) => URL.revokeObjectURL(u));
+      return;
+    }
+
+    doc.open();
+    doc.write(`<!doctype html><html><head><style>
+      @page { size: ${pageW}mm ${pageH}mm; margin: 0; }
+      body { margin: 0; }
+      img { width: ${pageW}mm; height: ${pageH}mm; object-fit: contain; display: block; page-break-after: always; }
+      img:last-child { page-break-after: auto; }
+    </style></head><body></body></html>`);
+    doc.close();
+
+    let loadedCount = 0;
+    const triggerPrint = () => {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      setTimeout(() => {
+        iframe.remove();
+        imgUrls.forEach((u) => URL.revokeObjectURL(u));
+      }, 1000);
+    };
+
+    imgUrls.forEach((url) => {
+      const imgEl = doc.createElement('img');
+      imgEl.src = url;
+      const onReady = () => {
+        loadedCount++;
+        if (loadedCount === imgUrls.length) {
+          triggerPrint();
+        }
+      };
+      if (imgEl.complete) {
+        onReady();
+      } else {
+        imgEl.onload = onReady;
+        imgEl.onerror = onReady;
+      }
+      doc.body.appendChild(imgEl);
+    });
+  };
+
+  const activePresetId = useMemo(() => {
+    const match = LABEL_PRESETS.find(
+      (p) =>
+        p.width === config.width &&
+        p.height === config.height &&
+        p.unit === config.unit &&
+        p.dpmm === config.dpmm
+    );
+    return match ? match.id : 'custom';
+  }, [config.width, config.height, config.unit, config.dpmm]);
+
+  return (
+    <div className="flex flex-col h-screen w-screen overflow-hidden bg-[#F6F7F9] dark:bg-[#0D1117] text-slate-900 dark:text-slate-100">
+      {/* Top Bar Contract: 3 zones, single row, clean typography */}
+      <header className="flex items-center justify-between gap-8 px-5 sm:px-6 h-14 bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-slate-800 shrink-0">
+        {/* Zone 1: Brand Wordmark */}
+        <a
+          href="#top"
+          onClick={(e) => e.preventDefault()}
+          className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+        >
+          ZPL Studio
+        </a>
+
+        {/* Zone 2: 4 Clean Single-Line Nav Links */}
+        <nav
+          aria-label="Ferramentas principais"
+          className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
+        >
+          <button
+            type="button"
+            onClick={() => setDrawerMode('templates')}
+            className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          >
+            Modelos
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerMode('image')}
+            className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          >
+            Imagem para ZPL
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerMode('reference')}
+            className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          >
+            Referência ZPL
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerMode('drafts')}
+            className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded"
+          >
+            Rascunhos{drafts.length > 0 ? ` (${drafts.length})` : ''}
+          </button>
+        </nav>
+
+        {/* Zone 3: 1 Primary Action */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={handleDownloadPng}
+            disabled={!zpl.trim()}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#161B22]"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Baixar PNG</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Workspace Configuration Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-5 sm:px-6 py-2.5 bg-[#F6F7F9] dark:bg-[#12171E] border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Preset Selector */}
+          <div className="flex items-center gap-1.5">
+            <label
+              htmlFor="preset-select"
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+            >
+              Formato
+            </label>
+            <select
+              id="preset-select"
+              value={activePresetId}
+              onChange={(e) => handlePresetChange(e.target.value)}
+              className="h-8 px-2.5 text-xs font-medium bg-white dark:bg-[#0D1117] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              {LABEL_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} — {p.dimensions}
+                </option>
+              ))}
+              {activePresetId === 'custom' && <option value="custom">Personalizado</option>}
+            </select>
+          </div>
+
+          {/* Density (dpmm) */}
+          <div className="flex items-center gap-1.5">
+            <label
+              htmlFor="dpmm-select"
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+            >
+              Densidade
+            </label>
+            <select
+              id="dpmm-select"
+              value={config.dpmm}
+              onChange={(e) =>
+                setConfig((prev) => ({ ...prev, dpmm: Number(e.target.value) as Dpmm }))
+              }
+              className="h-8 px-2.5 text-xs font-mono tabular-nums bg-white dark:bg-[#0D1117] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value={6}>6 dpmm (152 dpi)</option>
+              <option value={8}>8 dpmm (203 dpi)</option>
+              <option value={12}>12 dpmm (300 dpi)</option>
+              <option value={24}>24 dpmm (600 dpi)</option>
+            </select>
+          </div>
+
+          {/* Width x Height + Unit */}
+          <div className="flex items-center gap-1.5">
+            <label
+              htmlFor="label-width"
+              className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap"
+            >
+              Tamanho
+            </label>
+            <input
+              id="label-width"
+              type="number"
+              min={config.unit === 'in' ? 0.5 : 10}
+              max={config.unit === 'in' ? 15 : 380}
+              step={config.unit === 'in' ? 0.25 : 1}
+              value={config.width}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                if (Number.isFinite(v) && v > 0) {
+                  setConfig((prev) => ({ ...prev, width: v }));
+                }
+              }}
+              aria-label="Largura da etiqueta"
+              className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white dark:bg-[#0D1117] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <span className="text-xs text-slate-400" aria-hidden="true">
+              ×
+            </span>
+            <input
+              id="label-height"
+              type="number"
+              min={config.unit === 'in' ? 0.5 : 10}
+              max={config.unit === 'in' ? 15 : 380}
+              step={config.unit === 'in' ? 0.25 : 1}
+              value={config.height}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                if (Number.isFinite(v) && v > 0) {
+                  setConfig((prev) => ({ ...prev, height: v }));
+                }
+              }}
+              aria-label="Altura da etiqueta"
+              className="w-16 h-8 px-2 text-xs font-mono tabular-nums bg-white dark:bg-[#0D1117] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <select
+              aria-label="Unidade de medida"
+              value={config.unit}
+              onChange={(e) => handleUnitChange(e.target.value as Unit)}
+              className="h-8 px-2 text-xs font-medium bg-white dark:bg-[#0D1117] text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="mm">mm</option>
+              <option value="cm">cm</option>
+              <option value="in">pol</option>
+            </select>
+          </div>
+
+          {/* Rotation button */}
+          <button
+            type="button"
+            onClick={handleRotate}
+            title="Girar visualização em 90 graus"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium bg-white dark:bg-[#0D1117] text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+            <span className="font-mono tabular-nums">{config.rotation}°</span>
+          </button>
+        </div>
+
+        {/* Right Controls: Engine Segmented Switch + Redraw + Theme */}
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <div
+            role="group"
+            aria-label="Motor de renderização"
+            className="inline-flex items-center p-0.5 bg-slate-200/80 dark:bg-slate-800/90 rounded-lg"
+          >
+            <button
+              type="button"
+              onClick={() => setConfig((prev) => ({ ...prev, engine: 'local' }))}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                config.engine === 'local'
+                  ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Motor Local
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfig((prev) => ({ ...prev, engine: 'labelary' }))}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                config.engine === 'labelary'
+                  ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              API Labelary
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRenderTrigger((n) => n + 1)}
+            title="Forçar atualização da etiqueta"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium bg-white dark:bg-[#0D1117] text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Redesenhar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setDarkMode((d) => !d)}
+            aria-label={darkMode ? 'Alternar para modo claro' : 'Alternar para modo escuro'}
+            title={darkMode ? 'Modo claro' : 'Modo escuro'}
+            className="inline-flex items-center justify-center w-8 h-8 bg-white dark:bg-[#0D1117] text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Mobile Drawer Quick Links + View Switcher */}
+      <div className="flex md:hidden items-center justify-between gap-2 px-4 py-2 bg-white dark:bg-[#161B22] border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg">
+          <button
+            type="button"
+            onClick={() => setMobileTab('editor')}
+            className={`px-3 py-1 text-xs font-medium rounded-md whitespace-nowrap ${
+              mobileTab === 'editor'
+                ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            Editor ZPL
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab('preview')}
+            className={`px-3 py-1 text-xs font-medium rounded-md whitespace-nowrap ${
+              mobileTab === 'preview'
+                ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-400'
+            }`}
+          >
+            Etiqueta
+          </button>
+        </div>
+
+        <div className="flex items-center gap-3 text-xs font-medium text-blue-700 dark:text-blue-400">
+          <button type="button" onClick={() => setDrawerMode('templates')}>
+            Modelos
+          </button>
+          <button type="button" onClick={() => setDrawerMode('image')}>
+            Imagem
+          </button>
+          <button type="button" onClick={() => setDrawerMode('reference')}>
+            Ajuda
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split-Pane Workbench */}
+      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[minmax(420px,45%)_1fr] overflow-hidden">
+        <div
+          className={`h-full min-h-0 ${
+            mobileTab === 'editor' ? 'block' : 'hidden lg:block'
+          }`}
+        >
+          <ZplEditor
+            value={zpl}
+            onChange={setZpl}
+            onFormat={() => setZpl((prev) => formatZpl(prev))}
+            warnings={localWarnings}
+            fieldCount={fieldCount}
+            labelCount={totalLabels}
+          />
+        </div>
+
+        <div
+          className={`h-full min-h-0 ${
+            mobileTab === 'preview' ? 'block' : 'hidden lg:block'
+          }`}
+        >
+          <LabelPreview
+            config={config}
+            canvasRef={canvasRef}
+            labelaryImageUrl={labelaryImageUrl}
+            allPages={config.engine === 'labelary' ? labelaryPages : zebrashPages}
+            isLoading={config.engine === 'labelary' ? labelaryLoading : localInitializing}
+            errorMessage={labelaryError}
+            totalLabels={totalLabels}
+            widthDots={widthDots}
+            heightDots={heightDots}
+            hasZplContent={zpl.trim().length > 0}
+            onChangeLabelIndex={(idx) =>
+              setConfig((prev) => ({ ...prev, labelIndex: idx }))
+            }
+            onChangeViewMode={(mode) =>
+              setConfig((prev) => ({ ...prev, viewMode: mode }))
+            }
+            onDownloadPagePng={handleDownloadPagePng}
+            onDownloadPdf={handleDownloadPdf}
+            onCopyImage={handleCopyImage}
+            onPrintLabel={handlePrintLabel}
+            onRetryLabelary={() => setRenderTrigger((n) => n + 1)}
+            onSwitchToLocal={() =>
+              setConfig((prev) => ({ ...prev, engine: 'local' }))
+            }
+            onLoadDefaultTemplate={() => handleSelectTemplate(DEFAULT_TEMPLATE)}
+          />
+        </div>
+      </main>
+
+      {/* Interactive Side Drawer for Templates, Image-to-ZPL, Reference & Drafts */}
+      <DrawerModal
+        mode={drawerMode}
+        onClose={() => setDrawerMode(null)}
+        onSelectTemplate={handleSelectTemplate}
+        onInsertSnippet={handleInsertSnippet}
+        drafts={drafts}
+        onSaveDraft={handleSaveDraft}
+        onLoadDraft={handleLoadDraft}
+        onDeleteDraft={handleDeleteDraft}
+      />
+    </div>
+  );
+}

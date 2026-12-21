@@ -1,0 +1,6 @@
+{
+  "name": "ZPL Studio",
+  "description": "Visualizador e editor de etiquetas ZPL em tempo real com suporte a códigos de barras, QR Code, gráficos, régua de precisão e exportação em PNG e PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
