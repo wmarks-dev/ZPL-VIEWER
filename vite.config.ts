@@ -7,6 +7,21 @@ import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
     plugins: [
+      {
+        name: 'strip-missing-zpl-renderer-sourcemap',
+        enforce: 'pre',
+        load(id) {
+          const cleanId = id.split('?')[0];
+          if (cleanId.includes('zpl-renderer-js') && cleanId.endsWith('.js') && fs.existsSync(cleanId)) {
+            const code = fs.readFileSync(cleanId, 'utf-8');
+            return {
+              code: code.replace(/\n?\/\/# sourceMappingURL=.*$/m, ''),
+              map: null,
+            };
+          }
+          return null;
+        },
+      },
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like
