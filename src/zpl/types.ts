@@ -30,7 +30,18 @@ export interface ZplWarning {
   severity: 'warning' | 'info' | 'error';
   message: string;
   command?: string;
+  line?: number;
+  category?: 'syntax' | 'margin' | 'overlap' | 'barcode';
 }
+
+export interface FieldBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type ZplFieldKind = 'text' | 'barcode' | 'box' | 'graphic';
 
 export interface FontSpec {
   name: string;
@@ -112,6 +123,7 @@ export interface BarcodeSpec {
 }
 
 export interface ZplField {
+  id: number;
   x: number;
   y: number;
   isTypeset: boolean;
@@ -126,6 +138,12 @@ export interface ZplField {
   barcode?: BarcodeSpec;
   data?: string;
   hexIndicator?: string;
+  sourceLine: number;
+  endLine: number;
+  startOffset: number;
+  endOffset: number;
+  kind: ZplFieldKind;
+  bbox: FieldBoundingBox;
 }
 
 export interface ParsedLabel {
@@ -138,6 +156,14 @@ export interface ParsedLabel {
   printQuantity: number;
   fields: ZplField[];
   warnings: ZplWarning[];
+}
+
+export interface WmsVariable {
+  token: string; // e.g. "{{LOTE}}", "@SKU@", "~lpn,30~"
+  key: string; // e.g. "LOTE", "SKU", "lpn"
+  syntax: 'double-brace' | 'single-brace' | 'tilde' | 'at' | 'percent' | 'dollar' | 'angle';
+  occurrences: number;
+  maxLength?: number;
 }
 
 export interface ZplTemplate {

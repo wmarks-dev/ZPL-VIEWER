@@ -11,8 +11,17 @@ export const LABEL_PRESETS: LabelPreset[] = [
     dpmm: 8,
   },
   {
+    id: 'wms-100x70',
+    name: 'Recebimento / Quarentena',
+    dimensions: '100 × 70 mm',
+    width: 100,
+    height: 70,
+    unit: 'mm',
+    dpmm: 8,
+  },
+  {
     id: 'logistics-100x50',
-    name: 'Logística Média',
+    name: 'Logística / Picking',
     dimensions: '100 × 50 mm',
     width: 100,
     height: 50,
@@ -58,6 +67,228 @@ export const LABEL_PRESETS: LabelPreset[] = [
 ];
 
 export const ZPL_TEMPLATES: ZplTemplate[] = [
+  {
+    id: 'wms-volume-vars',
+    name: 'WMS · Expedição / Volume com Variáveis {{...}}',
+    category: 'WMS',
+    description: 'Modelo pronto para testar o Simulador de Variáveis WMS (nome longo, endereço, NF-e, volume 1/N e rastreio).',
+    width: 100,
+    height: 150,
+    unit: 'mm',
+    dpmm: 8,
+    zpl: `^XA
+^CI28
+^PW800
+^LL1200
+
+^FX Moldura com margem segura de 3 mm (24 dots)
+^FO24,24^GB752,1152,3^FS
+
+^FX Cabeçalho de expedição
+^FO24,24^GB752,96,96^FS
+^FO44,44^FR^A0N,40,36^FD{{TRANSPORTADORA}}^FS
+^FO44,90^FR^A0N,22,20^FDROTA: {{ROTA}}   EMISSÃO: {{DATA}}^FS
+
+^FX Destinatário (teste o modo Pior Caso para validar quebra ^FB)
+^FO44,142^A0N,20,18^FDDESTINATÁRIO^FS
+^FO44,168^A0N,34,30^FB712,2,4,L,0^FD{{DESTINATARIO}}^FS
+^FO44,248^A0N,24,22^FB712,3,4,L,0^FD{{ENDERECO}}^FS
+^FO44,344^A0N,34,32^FDCEP: {{CEP}}^FS
+
+^FO24,394^GB752,3,3^FS
+
+^FX Bloco fiscal e separação WMS
+^FO44,414^A0N,20,18^FDPEDIDO WMS^FS
+^FO44,440^A0N,30,28^FD{{PEDIDO}}^FS
+^FO396,394^GB2,96,2^FS
+
+^FO416,414^A0N,20,18^FDNOTA FISCAL^FS
+^FO416,440^A0N,30,28^FDNF-e {{NFE}}^FS
+
+^FO24,490^GB752,3,3^FS
+
+^FX Volume e Peso em destaque
+^FO44,510^A0N,20,18^FDVOLUME^FS
+^FO44,538^A0N,54,48^FD{{VOLUME}}^FS
+^FO300,490^GB2,120,2^FS
+
+^FO320,510^A0N,20,18^FDPESO BRUTO^FS
+^FO320,544^A0N,42,38^FD{{PESO}}^FS
+^FO560,490^GB2,120,2^FS
+
+^FO580,510^A0N,20,18^FDSKU PRINCIPAL^FS
+^FO580,544^A0N,26,24^FB180,2,2,L,0^FD{{SKU}}^FS
+
+^FO24,610^GB752,3,3^FS
+
+^FX Código de barras Code 128 do volume
+^FO44,634^A0N,22,20^FDETIQUETA DE RASTREAMENTO / VOLUME^FS
+^BY3,2.5,140
+^FO84,672^BCN,140,Y,N,N^FD{{RASTREIO}}^FS
+
+^FO24,864^GB752,2,2^FS
+
+^FX Conferência por QR Code e lote
+^FO44,892^A0N,20,18^FDLOTE / CONTROLE^FS
+^FO44,920^A0N,30,28^FD{{LOTE}}^FS
+^FO44,964^A0N,20,18^FDVALIDADE: {{VALIDADE}}^FS
+^FO44,996^A0N,20,18^FDCONFERIDO NA EXPEDIÇÃO WMS^FS
+^FO590,884^BQN,2,5^FDQA,{{RASTREIO}}|{{PEDIDO}}|{{VOLUME}}^FS
+^XZ`,
+  },
+  {
+    id: 'wms-pallet-sscc',
+    name: 'WMS · Palete / SSCC (GS1-128)',
+    category: 'WMS',
+    description: 'Etiqueta logística 100×150 mm padrão GS1 com GTIN (01), Lote (10), Validade (17), Qtde (37) e SSCC-18 (00).',
+    width: 100,
+    height: 150,
+    unit: 'mm',
+    dpmm: 8,
+    zpl: `^XA
+^CI28
+^PW800
+^LL1200
+
+^FO24,24^GB752,1152,3^FS
+
+^FX Cabeçalho do palete
+^FO24,24^GB752,88,88^FS
+^FO44,44^FR^A0N,44,40^FDIDENTIFICAÇÃO DE PALETE · GS1^FS
+^FO630,48^FR^A0N,34,30^FDCD-SP01^FS
+
+^FX Dados do item paletizado
+^FO44,132^A0N,20,18^FDPRODUTO / DESCRIÇÃO^FS
+^FO44,158^A0N,32,28^FB712,2,4,L,0^FDCONJUNTO SENSOR ÓPTICO INDUSTRIAL XR-420 (CX MASTER)^FS
+
+^FO24,238^GB752,2,2^FS
+
+^FX Grade técnica GS1
+^FO44,254^A0N,20,18^FDGTIN-14 (01)^FS
+^FO44,280^A0N,32,30^FD17898357410029^FS
+^FO410,238^GB2,92,2^FS
+
+^FO430,254^A0N,20,18^FDQUANTIDADE (37)^FS
+^FO430,280^A0N,32,30^FD48 CAIXAS^FS
+
+^FO24,330^GB752,2,2^FS
+
+^FO44,346^A0N,20,18^FDLOTE (10)^FS
+^FO44,372^A0N,32,30^FDL268841A^FS
+^FO300,330^GB2,92,2^FS
+
+^FO320,346^A0N,20,18^FDVALIDADE (17)^FS
+^FO320,372^A0N,32,30^FD30/06/2028^FS
+^FO560,330^GB2,92,2^FS
+
+^FO580,346^A0N,20,18^FDPESO BRUTO^FS
+^FO580,372^A0N,32,30^FD420 kg^FS
+
+^FO24,422^GB752,3,3^FS
+
+^FX Código GS1-128 Superior: GTIN + Quantidade
+^FO44,442^A0N,22,20^FDGS1-128 · GTIN + QUANTIDADE^FS
+^BY2,2.5,120
+^FO64,478^BCN,120,Y,N,N^FD>;(01)17898357410029(37)48^FS
+
+^FO24,644^GB752,2,2^FS
+
+^FX Código GS1-128 Intermediário: Validade + Lote
+^FO44,664^A0N,22,20^FDGS1-128 · VALIDADE + LOTE^FS
+^BY2,2.5,120
+^FO64,700^BCN,120,Y,N,N^FD>;(17)280630(10)L268841A^FS
+
+^FO24,866^GB752,3,3^FS
+
+^FX Código GS1-128 Principal: SSCC-18 (00)
+^FO44,886^A0N,24,22^FDSSCC-18 · CÓDIGO SERIADO DO PALETE^FS
+^BY3,2.5,160
+^FO54,926^BCN,160,Y,N,N^FD>;(00)378912345600001238^FS
+^XZ`,
+  },
+  {
+    id: 'wms-picking-location',
+    name: 'WMS · Endereço de Picking / Prateleira',
+    category: 'WMS',
+    description: 'Etiqueta 100×50 mm de alto contraste para porta-paletes e estantes com seta de nível e Code 128.',
+    width: 100,
+    height: 50,
+    unit: 'mm',
+    dpmm: 8,
+    zpl: `^XA
+^CI28
+^PW800
+^LL400
+
+^FO20,20^GB760,360,4^FS
+
+^FX Faixa lateral invertida indicando o nível / andar
+^FO20,20^GB130,360,130^FS
+^FO40,56^FR^A0N,30,26^FDNÍVEL^FS
+^FO50,110^FR^A0N,130,110^FD02^FS
+^FO36,274^FR^A0N,26,24^FD▲ ACIMA^FS
+^FO36,314^FR^A0N,20,18^FDZONA PICK^FS
+
+^FX Endereço principal legível à distância
+^FO176,38^A0N,24,22^FDENDEREÇO DE ARMAZENAGEM · RUA / PRÉDIO / NÍVEL / APTO^FS
+^FO176,74^A0N,104,88^FDA-04-02-01^FS
+
+^FO176,192^GB584,3,3^FS
+
+^FX Código de barras Code 128 para coletor RF
+^BY3,2.5,110
+^FO210,214^BCN,110,Y,N,N^FDA040201^FS
+^XZ`,
+  },
+  {
+    id: 'wms-receiving-quarantine',
+    name: 'WMS · Recebimento / Quarentena',
+    category: 'WMS',
+    description: 'Etiqueta 100×70 mm de entrada de mercadoria com tarja de quarentena, NF, lote e DataMatrix GS1.',
+    width: 100,
+    height: 70,
+    unit: 'mm',
+    dpmm: 8,
+    zpl: `^XA
+^CI28
+^PW800
+^LL560
+
+^FO20,20^GB760,520,3^FS
+
+^FX Tarja de status em destaque
+^FO20,20^GB760,82,82^FS
+^FO40,40^FR^A0N,44,40^FDQUARENTENA · AGUARDANDO CQ^FS
+
+^FX Dados do recebimento
+^FO40,120^A0N,20,18^FDFORNECEDOR^FS
+^FO40,144^A0N,28,26^FDINDÚSTRIA METALÚRGICA PAULISTA LTDA^FS
+
+^FO20,184^GB760,2,2^FS
+
+^FO40,200^A0N,20,18^FDITEM / SKU^FS
+^FO40,224^A0N,34,30^FDSKU-88410-BR^FS
+^FO360,184^GB2,92,2^FS
+
+^FO380,200^A0N,20,18^FDNOTA FISCAL^FS
+^FO380,224^A0N,30,28^FDNF 001.928.440^FS
+
+^FO20,276^GB760,2,2^FS
+
+^FO40,294^A0N,20,18^FDLOTE FORNECEDOR^FS
+^FO40,318^A0N,30,28^FDL26-9940B^FS
+
+^FO40,364^A0N,20,18^FDDATA RECEBIMENTO          QTD RECEBIDA^FS
+^FO40,388^A0N,28,26^FD22/12/2026                 240 UN^FS
+
+^FO40,444^A0N,22,20^FDCONFERENTE: __________________^FS
+^FO40,484^A0N,20,18^FDLIBERAÇÃO CQ: [  ] APROVADO   [  ] BLOQUEADO^FS
+
+^FX DataMatrix GS1 de rastreabilidade interna
+^FO578,300^BXN,7,200^FD(01)17898357410029(10)L269940B(17)280630^FS
+^FO578,494^A0N,18,16^FDGS1 DataMatrix^FS
+^XZ`,
+  },
   {
     id: 'shipping-br',
     name: 'Etiqueta de Envio (E-commerce)',

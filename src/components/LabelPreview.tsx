@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Crosshair,
   Download,
   FileDown,
   Grid,
@@ -14,6 +15,7 @@ import {
   RefreshCw,
   Rows3,
   Ruler,
+  Scan,
   Square,
   ZoomIn,
   ZoomOut,
@@ -21,9 +23,11 @@ import {
 import {
   dpmmToDpi,
   toMm,
+  type FieldBoundingBox,
   type LabelConfig,
   type PreviewViewMode,
   type Rotation,
+  type ZplField,
 } from '../zpl/types';
 import { drawDataUrlToCanvas } from '../zpl/zebrashEngine';
 
@@ -38,6 +42,18 @@ interface LabelPreviewProps {
   widthDots: number;
   heightDots: number;
   hasZplContent: boolean;
+  // Visual Inspector & Safe Margin props
+  fields: ZplField[];
+  printOrientation: 'N' | 'I';
+  highlightedLine: number | null;
+  inspectorEnabled: boolean;
+  onToggleInspector: () => void;
+  onInspectFieldLine: (line: number) => void;
+  showSafeMargin: boolean;
+  safeMarginMm: number;
+  onToggleSafeMargin: () => void;
+  onChangeSafeMarginMm: (mm: number) => void;
+  // Existing actions
   onChangeLabelIndex: (nextIndex: number) => void;
   onChangeViewMode: (mode: PreviewViewMode) => void;
   onDownloadPagePng: (index: number) => void;
@@ -89,6 +105,47 @@ function PageSurface({ src, rotation, applyRotation, alt }: PageSurfaceProps) {
   );
 }
 
+function transformBboxForRotation(
+  bbox: FieldBoundingBox,
+  widthDots: number,
+  heightDots: number,
+  totalRotation: number
+): FieldBoundingBox {
+  const rot = ((totalRotation % 360) + 360) % 360;
+  if (rot === 90) {
+    return {
+      x: heightDots - (bbox.y + bbox.height),
+      y: bbox.x,
+      width: bbox.height,
+      height: bbox.width,
+    };
+  }
+  if (rot === 180) {
+    return {
+      x: widthDots - (bbox.x + bbox.width),
+      y: heightDots - (bbox.y + bbox.height),
+      width: bbox.width,
+      height: bbox.height,
+    };
+  }
+  if (rot === 270) {
+    return {
+      x: bbox.y,
+      y: widthDots - (bbox.x + bbox.width),
+      width: bbox.height,
+      height: bbox.width,
+    };
+  }
+  return bbox;
+}
+
+function getFieldKindLabel(kind: ZplField['kind']): string {
+  if (kind === 'barcode') return 'Código de barras';
+  if (kind === 'text') return 'Texto';
+  if (kind === 'box') return 'Caixa/linha';
+  return 'Gráfico';
+}
+
 export function LabelPreview({
   config,
   canvasRef,
@@ -100,6 +157,16 @@ export function LabelPreview({
   widthDots,
   heightDots,
   hasZplContent,
+  fields,
+  printOrientation,
+  highlightedLine,
+  inspectorEnabled,
+  onToggleInspector,
+  onInspectFieldLine,
+  showSafeMargin,
+  safeMarginMm,
+  onToggleSafeMargin,
+  onChangeSafeMarginMm,
   onChangeLabelIndex,
   onChangeViewMode,
   onDownloadPagePng,
@@ -118,6 +185,7 @@ export function LabelPreview({
   const [showGrid, setShowGrid] = useState<boolean>(false);
   const [copiedImg, setCopiedImg] = useState<boolean>(false);
   const [copiedCoords, setCopiedCoords] = useState<string | null>(null);
+  const [hoveredFieldId, setHoveredFieldId] = useState<number | null>(null);
   const [hoverCoords, setHoverCoords] = useState<{
     xDots: number;
     yDots: number;
@@ -149,7 +217,6 @@ export function LabelPreview({
       const availH = Math.max(160, el.clientHeight - padding);
       const scaleW = availW / Math.max(1, displayWidthDots);
       const scaleH = availH / Math.max(1, displayHeightDots);
-      // In list mode, cap slightly smaller vertically so multiple labels scan comfortably
       const computed = isListMode
         ? Math.min(scaleW, scaleH * 0.82, 1.2)
         : Math.min(scaleW, scaleH, 1.5);
@@ -165,6 +232,87 @@ export function LabelPreview({
   const activeScale = zoomMode === 'fit' ? fitScale : manualZoom;
   const renderedPxW = Math.round(displayWidthDots * activeScale);
   const renderedPxH = Math.round(displayHeightDots * activeScale);
+
+  const safeMarginPx = Math.max(2, Math.round(safeMarginMm * config.dpmm * activeScale));
+
+  // Pre-compute rotated field boxes + hollow-frame metadata for accurate geometric hit-testing
+  const overlayFields = useMemo(() => {
+    const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
+    const mapped = fields
+      .filter((f) => f.bbox.width > 0 && f.bbox.height > 0)
+      .map((field) => {
+        const box = transformBboxForRotation(field.bbox, widthDots, heightDots, totalRot);
+        const area = Math.max(1, box.width * box.height);
+        const gb = field.graphicBox;
+        const minSide = Math.min(box.width, box.height);
+        // A hollow frame is a ^GB box larger than 20 dots on both sides whose border thickness is less than half the smaller side
+        const isHollowFrame = Boolean(
+          gb && minSide > 20 && gb.thickness < minSide / 2
+        );
+        const strokeThickness = gb ? gb.thickness : 2;
+        // Priority tier: 0 = text/barcode/graphic content, 1 = solid shapes/lines, 2 = hollow outer frames
+        const tier =
+          field.kind === 'text' || field.kind === 'barcode' || field.kind === 'graphic'
+            ? 0
+            : isHollowFrame
+              ? 2
+              : 1;
+        return { field, box, area, isHollowFrame, strokeThickness, tier };
+      });
+
+    // Render larger boxes first, smaller content boxes last
+    mapped.sort((a, b) => b.area - a.area);
+    return mapped;
+  }, [fields, widthDots, heightDots, config.rotation, printOrientation]);
+
+  const hitTestFieldAt = (xDots: number, yDots: number) => {
+    let best: (typeof overlayFields)[number] | null = null;
+
+    for (const item of overlayFields) {
+      const { box, isHollowFrame, strokeThickness } = item;
+      const padX = box.width < 12 ? 6 : 2;
+      const padY = box.height < 12 ? 6 : 2;
+
+      const insideOuter =
+        xDots >= box.x - padX &&
+        xDots <= box.x + box.width + padX &&
+        yDots >= box.y - padY &&
+        yDots <= box.y + box.height + padY;
+
+      if (!insideOuter) continue;
+
+      // For hollow ^GB frames (like a border around the entire label), only match along the 4 edges
+      // so inner text, barcodes, and inner boxes are never blocked
+      if (isHollowFrame) {
+        const edgeBand = Math.max(strokeThickness + 4, 10);
+        const nearLeft = xDots <= box.x + edgeBand;
+        const nearRight = xDots >= box.x + box.width - edgeBand;
+        const nearTop = yDots <= box.y + edgeBand;
+        const nearBottom = yDots >= box.y + box.height - edgeBand;
+        if (!nearLeft && !nearRight && !nearTop && !nearBottom) {
+          continue;
+        }
+      }
+
+      if (
+        !best ||
+        item.tier < best.tier ||
+        (item.tier === best.tier && item.area < best.area)
+      ) {
+        best = item;
+      }
+    }
+
+    return best;
+  };
+
+  const hoveredFieldObj = useMemo(
+    () =>
+      inspectorEnabled
+        ? overlayFields.find((o) => o.field.id === hoveredFieldId) ?? null
+        : null,
+    [inspectorEnabled, overlayFields, hoveredFieldId]
+  );
 
   const handleZoomIn = () => {
     setZoomMode('manual');
@@ -200,9 +348,30 @@ export function LabelPreview({
     const xMm = Number((relX * displayWidthMm).toFixed(1));
     const yMm = Number((relY * displayHeightMm).toFixed(1));
     setHoverCoords({ xDots, yDots, xMm, yMm, labelNum });
+
+    if (inspectorEnabled && labelNum === undefined) {
+      const hit = hitTestFieldAt(xDots, yDots);
+      setHoveredFieldId(hit ? hit.field.id : null);
+    }
   };
 
-  const handleClickLabel = async () => {
+  const handleClickLabel = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if (inspectorEnabled && !isListMode) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        const xDots = Math.round(relX * displayWidthDots);
+        const yDots = Math.round(relY * displayHeightDots);
+        const hit = hitTestFieldAt(xDots, yDots);
+        if (hit) {
+          setHoveredFieldId(hit.field.id);
+          onInspectFieldLine(hit.field.sourceLine);
+        }
+      }
+      return;
+    }
+
     if (!hoverCoords) return;
     const snippet = `^FO${hoverCoords.xDots},${hoverCoords.yDots}`;
     try {
@@ -281,15 +450,15 @@ export function LabelPreview({
           <span className="font-mono tabular-nums whitespace-nowrap">
             {dpmmToDpi(config.dpmm)} dpi
           </span>
-          <span aria-hidden="true" className="hidden sm:inline">
+          <span aria-hidden="true" className="hidden 2xl:inline">
             ·
           </span>
-          <span className="hidden sm:inline font-mono tabular-nums whitespace-nowrap">
+          <span className="hidden 2xl:inline font-mono tabular-nums whitespace-nowrap">
             {Math.round(displayWidthMm)} × {Math.round(displayHeightMm)} mm
           </span>
         </div>
 
-        {/* Center/Right: Multi-label view mode, pager, view tools & export */}
+        {/* Center/Right: Multi-label view mode, pager, inspector/margin/grid/ruler tools & export */}
         <div className="flex items-center gap-1.5 flex-wrap">
           {totalLabels > 1 && (
             <div className="inline-flex items-center gap-2 mr-1 pr-2 border-r border-slate-200 dark:border-slate-700">
@@ -358,6 +527,52 @@ export function LabelPreview({
             </div>
           )}
 
+          {/* Visual Inspector Toggle (single view) */}
+          {!isListMode && (
+            <button
+              type="button"
+              onClick={onToggleInspector}
+              aria-pressed={inspectorEnabled}
+              title="Inspetor visual: clique em qualquer elemento da etiqueta para ir direto à linha no código ZPL"
+              className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                inspectorEnabled
+                  ? 'bg-blue-700 text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Inspetor</span>
+            </button>
+          )}
+
+          {/* Safe Margin Toggle + 2mm / 3mm quick switcher */}
+          <div className="inline-flex items-center">
+            <button
+              type="button"
+              onClick={onToggleSafeMargin}
+              aria-pressed={showSafeMargin}
+              title={`Mostrar ou ocultar guia de margem segura de corte (${safeMarginMm} mm)`}
+              className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                showSafeMargin
+                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 rounded-l-md'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md'
+              }`}
+            >
+              <Scan className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Margem</span>
+            </button>
+            {showSafeMargin && (
+              <button
+                type="button"
+                onClick={() => onChangeSafeMarginMm(safeMarginMm === 2 ? 3 : 2)}
+                title="Alternar margem segura entre 2 mm e 3 mm"
+                className="px-1.5 py-1.5 text-[11px] font-mono tabular-nums font-medium bg-amber-100/80 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border-l border-amber-300/80 dark:border-amber-800/80 hover:bg-amber-200/70 dark:hover:bg-amber-900/50 rounded-r-md transition-colors whitespace-nowrap shrink-0"
+              >
+                {safeMarginMm}mm
+              </button>
+            )}
+          </div>
+
           {/* Ruler toggle (single view) */}
           {!isListMode && (
             <button
@@ -371,7 +586,7 @@ export function LabelPreview({
               }`}
             >
               <Ruler className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Régua</span>
+              <span className="hidden 2xl:inline">Régua</span>
             </button>
           )}
 
@@ -386,11 +601,11 @@ export function LabelPreview({
             }`}
           >
             <Grid className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Grade</span>
+            <span className="hidden 2xl:inline">Grade</span>
           </button>
 
           {/* Zoom Controls */}
-          <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-md overflow-hidden mx-1">
+          <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-md overflow-hidden mx-0.5">
             <button
               type="button"
               onClick={handleZoomOut}
@@ -406,7 +621,7 @@ export function LabelPreview({
               className="px-2 py-1 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-x border-slate-200 dark:border-slate-700 whitespace-nowrap"
             >
               {zoomMode === 'fit'
-                ? `Ajustar (${Math.round(activeScale * 100)}%)`
+                ? `${Math.round(activeScale * 100)}%`
                 : `${Math.round(activeScale * 100)}%`}
             </button>
             <button
@@ -426,14 +641,14 @@ export function LabelPreview({
               onClick={handleCopyImageClick}
               disabled={!hasZplContent}
               title="Copiar imagem da etiqueta para a área de transferência"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
             >
               {copiedImg ? (
                 <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
-              <span className="hidden 2xl:inline">{copiedImg ? 'Copiada' : 'Copiar imagem'}</span>
+              <span className="hidden 2xl:inline">{copiedImg ? 'Copiada' : 'Copiar'}</span>
             </button>
           )}
 
@@ -446,7 +661,7 @@ export function LabelPreview({
                 ? `Baixar todas as ${totalLabels} etiquetas em um único PDF`
                 : 'Baixar etiqueta em PDF em tamanho real'
             }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FileDown className="w-3.5 h-3.5" />
             <span>PDF</span>
@@ -461,10 +676,10 @@ export function LabelPreview({
                 ? `Imprimir todas as ${totalLabels} etiquetas`
                 : 'Imprimir etiqueta atual'
             }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Printer className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Imprimir</span>
+            <span className="hidden 2xl:inline">Imprimir</span>
           </button>
         </div>
       </div>
@@ -596,6 +811,16 @@ export function LabelPreview({
                         }}
                       />
                     )}
+
+                    {showSafeMargin && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute border border-dashed border-red-500/80"
+                        style={{
+                          inset: `${safeMarginPx}px`,
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
               );
@@ -661,10 +886,19 @@ export function LabelPreview({
               {/* Thermal Paper Label Container */}
               <div
                 onMouseMove={(e) => handleMouseMoveLabel(e)}
-                onMouseLeave={() => setHoverCoords(null)}
+                onMouseLeave={() => {
+                  setHoverCoords(null);
+                  setHoveredFieldId(null);
+                }}
                 onClick={handleClickLabel}
-                title="Clique em qualquer ponto da etiqueta para copiar ^FOx,y"
-                className="relative bg-white rounded-[4px] overflow-hidden label-paper-shadow cursor-crosshair"
+                title={
+                  inspectorEnabled
+                    ? 'Clique em qualquer campo destacado para ir à linha correspondente no ZPL'
+                    : 'Clique em qualquer ponto da etiqueta para copiar ^FOx,y'
+                }
+                className={`relative bg-white rounded-[4px] overflow-hidden label-paper-shadow ${
+                  inspectorEnabled ? 'cursor-pointer' : 'cursor-crosshair'
+                }`}
                 style={{
                   width: `${renderedPxW}px`,
                   height: `${renderedPxH}px`,
@@ -701,9 +935,77 @@ export function LabelPreview({
                   />
                 )}
 
+                {/* Safe Margin Guide Overlay */}
+                {showSafeMargin && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute border border-dashed border-red-500/85 bg-transparent"
+                    style={{
+                      inset: `${safeMarginPx}px`,
+                    }}
+                  >
+                    <span className="absolute top-0.5 right-1 px-1 py-0.5 bg-white/85 text-[9px] font-mono tabular-nums font-semibold text-red-600 rounded">
+                      margem {safeMarginMm} mm
+                    </span>
+                  </div>
+                )}
+
+                {/* Bidirectional Cursor Highlight + Visual Inspector Overlays (pure pointer-events-none; hit-testing runs geometrically on container) */}
+                {overlayFields.map(({ field, box, isHollowFrame }) => {
+                  const isActiveFromEditor =
+                    highlightedLine !== null &&
+                    highlightedLine >= field.sourceLine &&
+                    highlightedLine <= field.endLine;
+                  const isHovered = inspectorEnabled && hoveredFieldId === field.id;
+
+                  if (!inspectorEnabled && !isActiveFromEditor) return null;
+                  // Keep hollow outer frames unobtrusive until hovered or selected in the editor
+                  if (isHollowFrame && !isHovered && !isActiveFromEditor) return null;
+
+                  const leftPct = (box.x / Math.max(1, displayWidthDots)) * 100;
+                  const topPct = (box.y / Math.max(1, displayHeightDots)) * 100;
+                  const widthPct = Math.max(0.8, (box.width / Math.max(1, displayWidthDots)) * 100);
+                  const heightPct = Math.max(0.8, (box.height / Math.max(1, displayHeightDots)) * 100);
+                  const tagInsideTop = topPct < 6;
+
+                  return (
+                    <div
+                      key={field.id}
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute transition-colors ${
+                        isHovered
+                          ? isHollowFrame
+                            ? 'border-2 border-blue-600 bg-transparent z-20'
+                            : 'border-[1.5px] border-blue-600 bg-blue-600/15 z-20'
+                          : isActiveFromEditor
+                            ? isHollowFrame
+                              ? 'border-2 border-blue-600/85 bg-transparent z-10'
+                              : 'border-[1.5px] border-blue-600 bg-blue-500/10 z-10'
+                            : 'border border-blue-500/30 z-0'
+                      }`}
+                      style={{
+                        left: `${leftPct}%`,
+                        top: `${topPct}%`,
+                        width: `${widthPct}%`,
+                        height: `${heightPct}%`,
+                      }}
+                    >
+                      {(isHovered || (isActiveFromEditor && !hoveredFieldId)) && (
+                        <span
+                          className={`pointer-events-none absolute left-0 px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white bg-blue-700 rounded shadow-sm whitespace-nowrap ${
+                            tagInsideTop ? 'top-0.5' : '-top-5'
+                          }`}
+                        >
+                          L{field.sourceLine} · ^FO{field.x},{field.y}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+
                 {/* Loading overlay for Labelary API or first WASM boot */}
                 {isLoading && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white/80 backdrop-blur-[1px]">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white/80 backdrop-blur-[1px] z-30">
                     <Loader2 className="w-6 h-6 animate-spin text-blue-700" />
                     <span className="text-xs font-medium text-slate-700">
                       {config.engine === 'labelary'
@@ -718,21 +1020,33 @@ export function LabelPreview({
         )}
       </div>
 
-      {/* Quiet Coordinate Readout Footer (only shows real interactive cursor coordinates) */}
+      {/* Quiet Coordinate / Inspector Readout Footer */}
       <div className="flex items-center justify-between gap-4 px-4 py-1.5 bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
         <div className="font-mono tabular-nums truncate">
           {copiedCoords ? (
             <span className="text-emerald-700 dark:text-emerald-400 font-medium">
               Coordenada copiada: {copiedCoords}
             </span>
+          ) : hoveredFieldObj ? (
+            <span className="text-blue-700 dark:text-blue-400 font-medium">
+              Inspetor · Linha {hoveredFieldObj.field.sourceLine} ·{' '}
+              {getFieldKindLabel(hoveredFieldObj.field.kind)} · ^FO{hoveredFieldObj.field.x},
+              {hoveredFieldObj.field.y} (clique para ir ao código)
+            </span>
           ) : hoverCoords ? (
             <span>
               {hoverCoords.labelNum ? `Etiqueta ${hoverCoords.labelNum} · ` : ''}
               Cursor: ^FO{hoverCoords.xDots},{hoverCoords.yDots} · {hoverCoords.xMm} ×{' '}
-              {hoverCoords.yMm} mm (clique para copiar)
+              {hoverCoords.yMm} mm{inspectorEnabled ? '' : ' (clique para copiar)'}
+            </span>
+          ) : inspectorEnabled ? (
+            <span>
+              Modo Inspetor ativo: clique em qualquer campo da etiqueta para selecionar sua linha no ZPL
             </span>
           ) : (
-            <span>Passe o cursor sobre a etiqueta para inspecionar coordenadas ^FO em dots</span>
+            <span>
+              Passe o cursor para inspecionar ^FO · Mova o cursor no editor para destacar o campo na etiqueta
+            </span>
           )}
         </div>
         <div className="whitespace-nowrap shrink-0">

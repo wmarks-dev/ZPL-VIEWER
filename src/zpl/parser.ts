@@ -1,9 +1,11 @@
 import type {
   BarcodeSpec,
+  FieldBoundingBox,
   FontSpec,
   Orientation,
   ParsedLabel,
   ZplField,
+  ZplFieldKind,
   ZplWarning,
 } from './types';
 
@@ -11,6 +13,9 @@ interface RawCommand {
   prefix: '^' | '~';
   code: string;
   params: string;
+  startOffset: number;
+  endOffset: number;
+  line: number;
 }
 
 const VALID_ORIENTATIONS = new Set<Orientation>(['N', 'R', 'I', 'B']);
@@ -69,8 +74,31 @@ function decodeHexFieldData(raw: string, indicator: string): string {
   });
 }
 
+function buildLineStarts(source: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === '\n') starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLine(lineStarts: number[], offset: number): number {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.max(1, hi + 1);
+}
+
 function tokenizeZpl(source: string): RawCommand[] {
   const commands: RawCommand[] = [];
+  const lineStarts = buildLineStarts(source);
   let i = 0;
   const len = source.length;
 
@@ -81,11 +109,12 @@ function tokenizeZpl(source: string): RawCommand[] {
       continue;
     }
 
+    const startOffset = i;
+    const line = offsetToLine(lineStarts, startOffset);
     const prefix = ch as '^' | '~';
     i++;
     if (i >= len) break;
 
-    // Single-letter font command ^A (except ^A@)
     let code = '';
     if (prefix === '^' && source[i].toUpperCase() === 'A') {
       if (i + 1 < len && source[i + 1] === '@') {
@@ -103,7 +132,7 @@ function tokenizeZpl(source: string): RawCommand[] {
       i += 1;
     }
 
-    // For ^FD / ^FV, data continues until ^FS (or ^XZ)
+    // For ^FD / ^FV, data continues until ^FS (or ^XZ / ^XA)
     if (prefix === '^' && (code === 'FD' || code === 'FV')) {
       const start = i;
       while (i < len) {
@@ -116,17 +145,16 @@ function tokenizeZpl(source: string): RawCommand[] {
         i++;
       }
       const params = source.slice(start, i);
-      commands.push({ prefix, code, params });
+      commands.push({ prefix, code, params, startOffset, endOffset: i, line });
       continue;
     }
 
-    // For ^GF, capture until next ^ or ~ (note: Z64 / hex data does not contain ^ or ~)
     const start = i;
     while (i < len && source[i] !== '^' && source[i] !== '~') {
       i++;
     }
     const params = source.slice(start, i);
-    commands.push({ prefix, code, params });
+    commands.push({ prefix, code, params, startOffset, endOffset: i, line });
   }
 
   return commands;
@@ -169,11 +197,202 @@ function defaultBitmapFontSize(fontName: string): { height: number; width: numbe
   }
 }
 
+function rotateBBox(
+  originX: number,
+  originY: number,
+  w: number,
+  h: number,
+  orient: Orientation,
+  isTypeset: boolean
+): FieldBoundingBox {
+  if (isTypeset) {
+    if (orient === 'R') return { x: originX, y: originY, width: h, height: w };
+    if (orient === 'I') return { x: originX - w, y: originY, width: w, height: h };
+    if (orient === 'B') return { x: originX - h, y: originY - w, width: h, height: w };
+    return { x: originX, y: originY - h, width: w, height: h };
+  }
+
+  if (orient === 'R') return { x: originX, y: originY, width: h, height: w };
+  if (orient === 'I') return { x: originX - w, y: originY - h, width: w, height: h };
+  if (orient === 'B') return { x: originX, y: originY, width: h, height: w };
+  return { x: originX, y: originY, width: w, height: h };
+}
+
+function estimateBarcodeSize(spec: BarcodeSpec, rawData: string): { w: number; h: number } {
+  const cleaned = rawData.replace(/^>[:;98765]/, '').replace(/>[56789:;]/g, '');
+  const len = Math.max(1, cleaned.length);
+  const mw = Math.max(1, spec.moduleWidth);
+  const textExtra = spec.printInterpretation ? Math.round(14 + mw * 4) : 0;
+
+  switch (spec.type) {
+    case 'qrcode': {
+      const stripped = cleaned.replace(/^[HQML][AM],?/i, '');
+      const chars = stripped.length;
+      const modules = chars <= 14 ? 21 : chars <= 26 ? 25 : chars <= 42 ? 29 : chars <= 62 ? 33 : 37;
+      const mag = Math.max(1, spec.magnification ?? mw);
+      return { w: modules * mag, h: modules * mag };
+    }
+    case 'datamatrix': {
+      const modules = len <= 12 ? 14 : len <= 24 ? 18 : len <= 40 ? 22 : 26;
+      const cell = Math.max(1, spec.magnification ?? mw);
+      return { w: modules * cell, h: modules * cell };
+    }
+    case 'aztec': {
+      const modules = len <= 20 ? 19 : 23;
+      const mag = Math.max(1, spec.magnification ?? mw);
+      return { w: modules * mag, h: modules * mag };
+    }
+    case 'pdf417': {
+      const cols = spec.columns && spec.columns > 0 ? spec.columns : Math.max(3, Math.ceil(len / 8));
+      const rows = spec.rows && spec.rows > 0 ? spec.rows : Math.max(4, Math.ceil(len / cols));
+      return { w: (cols * 17 + 69) * mw, h: rows * Math.max(3, spec.height) };
+    }
+    case 'ean13':
+      return { w: 95 * mw, h: spec.height + textExtra };
+    case 'ean8':
+      return { w: 67 * mw, h: spec.height + textExtra };
+    case 'upca':
+      return { w: 95 * mw, h: spec.height + textExtra };
+    case 'code39':
+      return { w: Math.round(((len + 2) * (6 + 3 * spec.ratio) + len) * mw), h: spec.height + textExtra };
+    case 'interleaved2of5':
+      return { w: Math.round((len * (3 + 2 * spec.ratio) + 9) * mw), h: spec.height + textExtra };
+    case 'code128':
+    default: {
+      // Numeric pairs in Code 128C pack 2 digits per 11 modules
+      const isAllDigits = /^\d+$/.test(cleaned);
+      const codewords = isAllDigits ? Math.ceil(len / 2) : len;
+      const modules = codewords * 11 + 35;
+      return { w: modules * mw, h: spec.height + textExtra };
+    }
+  }
+}
+
+function finalizeFieldMetadata(
+  field: ZplField,
+  homeX: number,
+  homeY: number
+): ZplField {
+  const absX = homeX + field.x;
+  const absY = homeY + field.y;
+
+  if (field.graphicBox) {
+    field.kind = 'box';
+    field.bbox = {
+      x: absX,
+      y: absY,
+      width: field.graphicBox.width,
+      height: field.graphicBox.height,
+    };
+    return field;
+  }
+
+  if (field.graphicCircle) {
+    field.kind = 'graphic';
+    field.bbox = {
+      x: absX,
+      y: absY,
+      width: field.graphicCircle.diameter,
+      height: field.graphicCircle.diameter,
+    };
+    return field;
+  }
+
+  if (field.graphicEllipse) {
+    field.kind = 'graphic';
+    field.bbox = {
+      x: absX,
+      y: absY,
+      width: field.graphicEllipse.width,
+      height: field.graphicEllipse.height,
+    };
+    return field;
+  }
+
+  if (field.graphicDiagonal) {
+    field.kind = 'graphic';
+    field.bbox = {
+      x: absX,
+      y: absY,
+      width: field.graphicDiagonal.width,
+      height: field.graphicDiagonal.height,
+    };
+    return field;
+  }
+
+  if (field.graphicField) {
+    field.kind = 'graphic';
+    const w = field.graphicField.bytesPerRow * 8;
+    const h = Math.max(1, Math.ceil(field.graphicField.totalBytes / Math.max(1, field.graphicField.bytesPerRow)));
+    field.bbox = { x: absX, y: absY, width: w, height: h };
+    return field;
+  }
+
+  if (field.barcode) {
+    field.kind = 'barcode';
+    const { w, h } = estimateBarcodeSize(field.barcode, field.data ?? '');
+    const qrTopOffset = field.barcode.type === 'qrcode' && !field.isTypeset ? 10 : 0;
+    field.bbox = rotateBBox(
+      absX,
+      absY + qrTopOffset,
+      w,
+      h,
+      field.barcode.orientation,
+      field.isTypeset
+    );
+    return field;
+  }
+
+  field.kind = 'text';
+  const rawText = field.data ?? '';
+  if (!rawText) {
+    field.bbox = { x: absX, y: absY, width: 0, height: 0 };
+    return field;
+  }
+
+  const isZero = field.font.name === '0';
+  const charAdvance = field.font.width * (isZero ? 0.48 : 0.85);
+  const capH = Math.round(field.font.height * 0.85);
+
+  if (field.fieldBlock && field.fieldBlock.width > 0) {
+    const paragraphs = rawText.split(/\\&|\n/);
+    let totalLines = 0;
+    for (const para of paragraphs) {
+      const estW = Math.max(1, para.length) * charAdvance;
+      totalLines += Math.max(1, Math.ceil(estW / Math.max(1, field.fieldBlock.width)));
+    }
+    const usedLines = Math.min(field.fieldBlock.maxLines, Math.max(1, totalLines));
+    const blockH =
+      usedLines * field.font.height + Math.max(0, usedLines - 1) * field.fieldBlock.lineSpacing;
+    field.bbox = rotateBBox(
+      absX,
+      absY,
+      field.fieldBlock.width,
+      Math.max(capH, blockH),
+      field.font.orientation,
+      field.isTypeset
+    );
+  } else {
+    const lines = rawText.split(/\\&|\n/);
+    const maxChars = Math.max(...lines.map((l) => l.length), 1);
+    const estW = Math.round(maxChars * charAdvance);
+    const estH =
+      lines.length === 1
+        ? capH
+        : Math.round(lines.length * field.font.height * 1.15);
+    field.bbox = rotateBBox(absX, absY, estW, estH, field.font.orientation, field.isTypeset);
+  }
+
+  return field;
+}
+
 function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz: boolean): ParsedLabel {
   const warnings: ZplWarning[] = [];
   if (!hadOpenXa) {
     warnings.push({
       severity: 'warning',
+      category: 'syntax',
+      line: commands[0]?.line ?? 1,
       message: 'Comando ^XA (início da etiqueta) não encontrado. Aplicando renderização tolerante.',
       command: '^XA',
     });
@@ -181,6 +400,8 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
   if (!hadCloseXz) {
     warnings.push({
       severity: 'warning',
+      category: 'syntax',
+      line: commands[commands.length - 1]?.line ?? 1,
       message: 'Comando ^XZ (fim da etiqueta) ausente no fechamento do bloco.',
       command: '^XZ',
     });
@@ -207,16 +428,29 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
 
   const fields: ZplField[] = [];
   let currentField: ZplField | null = null;
+  let nextFieldId = 1;
 
-  const ensureField = (): ZplField => {
+  const createField = (cmd: RawCommand, x = 0, y = 0, isTypeset = false): ZplField => ({
+    id: nextFieldId++,
+    x,
+    y,
+    isTypeset,
+    reverse: false,
+    font: { ...defaultFont, orientation: defaultOrientation },
+    sourceLine: cmd.line,
+    endLine: cmd.line,
+    startOffset: cmd.startOffset,
+    endOffset: cmd.endOffset,
+    kind: 'text',
+    bbox: { x: 0, y: 0, width: 0, height: 0 },
+  });
+
+  const ensureField = (cmd: RawCommand): ZplField => {
     if (!currentField) {
-      currentField = {
-        x: 0,
-        y: 0,
-        isTypeset: false,
-        reverse: false,
-        font: { ...defaultFont, orientation: defaultOrientation },
-      };
+      currentField = createField(cmd);
+    } else {
+      currentField.endLine = cmd.line;
+      currentField.endOffset = cmd.endOffset;
     }
     return currentField;
   };
@@ -327,39 +561,48 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
 
       case 'FO':
       case 'FT': {
-        if (currentField && (currentField.data !== undefined || currentField.graphicBox || currentField.graphicCircle || currentField.graphicEllipse || currentField.graphicDiagonal || currentField.graphicField)) {
+        if (
+          currentField &&
+          (currentField.data !== undefined ||
+            currentField.graphicBox ||
+            currentField.graphicCircle ||
+            currentField.graphicEllipse ||
+            currentField.graphicDiagonal ||
+            currentField.graphicField)
+        ) {
           warnings.push({
             severity: 'info',
-            message: `Campo anterior sem ^FS antes de ^${code}${rawParams}. Fechado automaticamente.`,
+            category: 'syntax',
+            line: cmd.line,
+            message: `Linha ${cmd.line}: campo anterior sem ^FS antes de ^${code}${rawParams}.`,
             command: '^FS',
           });
-          fields.push(currentField);
+          fields.push(finalizeFieldMetadata(currentField, labelHomeX, labelHomeY));
         }
         const parts = rawParams.split(',');
-        currentField = {
-          x: parseIntSafe(parts[0], 0),
-          y: parseIntSafe(parts[1], 0),
-          isTypeset: code === 'FT',
-          reverse: false,
-          font: { ...defaultFont, orientation: defaultOrientation },
-        };
+        currentField = createField(
+          cmd,
+          parseIntSafe(parts[0], 0),
+          parseIntSafe(parts[1], 0),
+          code === 'FT'
+        );
         break;
       }
 
       case 'FR': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         field.reverse = true;
         break;
       }
 
       case 'FH': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         field.hexIndicator = rawParams.length > 0 ? rawParams.charAt(0) : '_';
         break;
       }
 
       case 'A': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const fontName = rawParams.charAt(0).toUpperCase() || defaultFont.name;
         let rest = rawParams.slice(1);
         let orient = defaultOrientation;
@@ -405,7 +648,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'A@': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         let rest = rawParams;
         let orient = defaultOrientation;
         if (rest.length > 0 && VALID_ORIENTATIONS.has(rest.charAt(0).toUpperCase() as Orientation)) {
@@ -426,7 +669,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'FB': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const parts = rawParams.split(',');
         const justRaw = (parts[3] || 'L').trim().toUpperCase();
         const justification =
@@ -442,7 +685,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'GB': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const parts = rawParams.split(',');
         const thickness = Math.max(1, parseIntSafe(parts[2], 1));
         const width = Math.max(thickness, parseIntSafe(parts[0], thickness));
@@ -454,7 +697,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'GC': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const parts = rawParams.split(',');
         const diameter = Math.max(3, parseIntSafe(parts[0], 20));
         const thickness = Math.max(1, parseIntSafe(parts[1], 1));
@@ -464,7 +707,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'GE': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const parts = rawParams.split(',');
         const width = Math.max(3, parseIntSafe(parts[0], 30));
         const height = Math.max(3, parseIntSafe(parts[1], 20));
@@ -475,7 +718,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'GD': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const parts = rawParams.split(',');
         const width = Math.max(3, parseIntSafe(parts[0], 30));
         const height = Math.max(3, parseIntSafe(parts[1], 30));
@@ -487,7 +730,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'GF': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const rawGf = cmd.params.replace(/\r?\n/g, '');
         const firstComma = rawGf.indexOf(',');
         const secondComma = rawGf.indexOf(',', firstComma + 1);
@@ -512,7 +755,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BC': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         const spec: BarcodeSpec = {
           type: 'code128',
@@ -529,7 +772,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'B3': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'code39',
@@ -544,7 +787,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BQ': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, 'N');
         const mag = Math.min(10, Math.max(1, parseIntSafe(parts[1], 3)));
         field.barcode = {
@@ -562,7 +805,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BX': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         const cellH = Math.min(20, Math.max(1, parseIntSafe(parts[0], 4)));
         field.barcode = {
@@ -581,7 +824,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BE': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'ean13',
@@ -596,7 +839,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'B8': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'ean8',
@@ -611,7 +854,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BU': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'upca',
@@ -626,7 +869,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'B2': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'interleaved2of5',
@@ -641,7 +884,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'B7': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         field.barcode = {
           type: 'pdf417',
@@ -658,7 +901,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
       }
 
       case 'BO': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         const { orient, parts } = splitOrientationParams(rawParams, defaultOrientation);
         const mag = Math.min(10, Math.max(1, parseIntSafe(parts[0], 3)));
         field.barcode = {
@@ -676,7 +919,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
 
       case 'FD':
       case 'FV': {
-        const field = ensureField();
+        const field = ensureField(cmd);
         let text = cmd.params.replace(/\r?\n$/, '');
         if (field.hexIndicator) {
           text = decodeHexFieldData(text, field.hexIndicator);
@@ -687,7 +930,9 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
 
       case 'FS': {
         if (currentField) {
-          fields.push(currentField);
+          currentField.endLine = cmd.line;
+          currentField.endOffset = cmd.endOffset;
+          fields.push(finalizeFieldMetadata(currentField, labelHomeX, labelHomeY));
           currentField = null;
         }
         break;
@@ -699,7 +944,7 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
   }
 
   if (currentField) {
-    fields.push(currentField);
+    fields.push(finalizeFieldMetadata(currentField, labelHomeX, labelHomeY));
   }
 
   return {
@@ -721,7 +966,7 @@ export function parseZplStream(zpl: string): ParsedLabel[] {
     return [];
   }
 
-  const allCommands = tokenizeZpl(trimmed);
+  const allCommands = tokenizeZpl(zpl);
   if (allCommands.length === 0) {
     return [];
   }

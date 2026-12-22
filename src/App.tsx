@@ -9,11 +9,18 @@ import {
 } from 'lucide-react';
 import { DrawerModal, type DrawerMode } from './components/DrawerModal';
 import { LabelPreview } from './components/LabelPreview';
-import { ZplEditor } from './components/ZplEditor';
+import { ZplEditor, type LineJumpRequest } from './components/ZplEditor';
 import { formatZpl, parseZplStream } from './zpl/parser';
 import { renderParsedLabel } from './zpl/renderer';
 import { drawDataUrlToCanvas, renderZplWithZebrash } from './zpl/zebrashEngine';
 import { LABEL_PRESETS, ZPL_TEMPLATES } from './zpl/templates';
+import { validateParsedLabel } from './zpl/validator';
+import {
+  extractWmsDirectives,
+  extractWmsVariables,
+  prepareZplForRendering,
+  suggestSampleValue,
+} from './zpl/variables';
 import {
   fromInches,
   toDots,
@@ -25,15 +32,16 @@ import {
   type SavedDraft,
   type Unit,
   type ZplTemplate,
-  type ZplWarning,
 } from './zpl/types';
 
 const STORAGE_ZPL_KEY = 'zpl_studio_current_zpl_v1';
 const STORAGE_CONFIG_KEY = 'zpl_studio_config_v1';
 const STORAGE_DRAFTS_KEY = 'zpl_studio_drafts_v1';
 const STORAGE_THEME_KEY = 'zpl_studio_theme_v1';
+const STORAGE_VARS_KEY = 'zpl_studio_vars_v1';
 
-const DEFAULT_TEMPLATE = ZPL_TEMPLATES[0];
+const DEFAULT_TEMPLATE =
+  ZPL_TEMPLATES.find((t) => t.id === 'shipping-br') ?? ZPL_TEMPLATES[0];
 
 const DEFAULT_CONFIG: LabelConfig = {
   dpmm: DEFAULT_TEMPLATE.dpmm,
@@ -86,6 +94,21 @@ function loadInitialDrafts(): SavedDraft[] {
   return [];
 }
 
+function loadInitialVariableValues(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(STORAGE_VARS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, string>;
+      }
+    }
+  } catch {
+    // Ignore malformed values
+  }
+  return {};
+}
+
 export default function App() {
   const [zpl, setZpl] = useState<string>(loadInitialZpl);
   const [config, setConfig] = useState<LabelConfig>(loadInitialConfig);
@@ -103,10 +126,22 @@ export default function App() {
     return false;
   });
 
+  // WMS Variable Simulator state
+  const [variableValues, setVariableValues] = useState<Record<string, string>>(
+    loadInitialVariableValues
+  );
+  const [variablesEnabled, setVariablesEnabled] = useState<boolean>(true);
+
+  // Visual Inspector & Safe Margin state
+  const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(false);
+  const [showSafeMargin, setShowSafeMargin] = useState<boolean>(false);
+  const [safeMarginMm, setSafeMarginMm] = useState<number>(2);
+  const [editorCursorLine, setEditorCursorLine] = useState<number | null>(null);
+  const [jumpToLineRequest, setJumpToLineRequest] = useState<LineJumpRequest | null>(null);
+  const jumpSeqRef = useRef<number>(0);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderSeqRef = useRef<number>(0);
-  const [localWarnings, setLocalWarnings] = useState<ZplWarning[]>([]);
-  const [fieldCount, setFieldCount] = useState<number>(0);
   const [zebrashPages, setZebrashPages] = useState<string[]>([]);
   const [localInitializing, setLocalInitializing] = useState<boolean>(true);
 
@@ -134,7 +169,7 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // Persist ZPL & config
+  // Persist ZPL, config, drafts & variable values
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_ZPL_KEY, zpl);
@@ -159,8 +194,25 @@ export default function App() {
     }
   }, [drafts]);
 
-  // Parse ZPL stream locally for instant field counts, warnings, and canvas fallback
-  const parsedLabels = useMemo(() => parseZplStream(zpl), [zpl]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_VARS_KEY, JSON.stringify(variableValues));
+    } catch {
+      // Ignore
+    }
+  }, [variableValues]);
+
+  // Extract WMS variables & JDA directives from raw ZPL and build ZPL-safe rendered output
+  const detectedVariables = useMemo(() => extractWmsVariables(zpl), [zpl]);
+  const detectedDirectives = useMemo(() => extractWmsDirectives(zpl), [zpl]);
+  const effectiveZpl = useMemo(
+    () => prepareZplForRendering(zpl, variableValues, variablesEnabled),
+    [zpl, variableValues, variablesEnabled]
+  );
+
+  // Parse effective ZPL locally for live field counts, inspector bboxes, GS1/margin validation & canvas fallback
+  // Note: prepareZplForRendering preserves 1:1 line numbering with raw ZPL.
+  const parsedLabels = useMemo(() => parseZplStream(effectiveZpl), [effectiveZpl]);
 
   const widthMm = useMemo(() => toMm(config.width, config.unit), [config.width, config.unit]);
   const heightMm = useMemo(() => toMm(config.height, config.unit), [config.height, config.unit]);
@@ -186,22 +238,30 @@ export default function App() {
     }
   }, [totalLabels, config.labelIndex]);
 
-  // Update live field counts & ZPL lint diagnostics from parser
-  useEffect(() => {
-    const label = parsedLabels[Math.min(config.labelIndex, Math.max(0, parsedLabels.length - 1))];
-    if (!label) {
-      setLocalWarnings([]);
-      setFieldCount(0);
-      return;
-    }
-    setLocalWarnings(label.warnings);
-    setFieldCount(label.fields.length);
+  const activeParsedLabel = useMemo(() => {
+    if (parsedLabels.length === 0) return null;
+    const idx = Math.min(config.labelIndex, parsedLabels.length - 1);
+    return parsedLabels[idx] ?? null;
   }, [parsedLabels, config.labelIndex]);
+
+  const fieldCount = activeParsedLabel?.fields.length ?? 0;
+
+  // Run live WMS validation: safe margin, edge overflow, field overlap, EAN/UPC/ITF/GS1-128 checks
+  const validationWarnings = useMemo(() => {
+    if (!activeParsedLabel) return [];
+    return validateParsedLabel(
+      activeParsedLabel,
+      widthDots,
+      heightDots,
+      config.dpmm,
+      safeMarginMm
+    );
+  }, [activeParsedLabel, widthDots, heightDots, config.dpmm, safeMarginMm]);
 
   // Local engine: render via zpl-renderer-js (Zebrash WASM), with automatic canvas fallback
   useEffect(() => {
     if (config.engine !== 'local') return;
-    if (!zpl.trim()) {
+    if (!effectiveZpl.trim()) {
       setZebrashPages([]);
       setLocalInitializing(false);
       return;
@@ -210,7 +270,7 @@ export default function App() {
     const seq = ++renderSeqRef.current;
     const timer = setTimeout(async () => {
       try {
-        const pages = await renderZplWithZebrash(zpl, widthMm, heightMm, config.dpmm);
+        const pages = await renderZplWithZebrash(effectiveZpl, widthMm, heightMm, config.dpmm);
         if (seq !== renderSeqRef.current) return;
         setLocalInitializing(false);
 
@@ -250,7 +310,7 @@ export default function App() {
     config.dpmm,
     widthMm,
     heightMm,
-    zpl,
+    effectiveZpl,
     renderTrigger,
     parsedLabels,
     widthDots,
@@ -279,7 +339,7 @@ export default function App() {
   // Labelary API render (debounced 450ms; supports single page & sequential all-pages list mode)
   useEffect(() => {
     if (config.engine !== 'labelary') return;
-    if (!zpl.trim()) {
+    if (!effectiveZpl.trim()) {
       revokeAllLabelaryUrls();
       setLabelaryImageUrl(null);
       setLabelaryPages([]);
@@ -298,7 +358,7 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            zpl,
+            zpl: effectiveZpl,
             dpmm: config.dpmm,
             widthIn: toInches(config.width, config.unit),
             heightIn: toInches(config.height, config.unit),
@@ -372,7 +432,7 @@ export default function App() {
     config.labelIndex,
     config.rotation,
     config.viewMode,
-    zpl,
+    effectiveZpl,
     renderTrigger,
     parsedLabels.length,
     revokeAllLabelaryUrls,
@@ -428,6 +488,60 @@ export default function App() {
       labelIndex: 0,
       rotation: 0,
     }));
+
+    // Auto-fill realistic defaults for any newly encountered variables in the template
+    const vars = extractWmsVariables(tpl.zpl);
+    if (vars.length > 0) {
+      setVariablesEnabled(true);
+      setVariableValues((prev) => {
+        const next = { ...prev };
+        for (const v of vars) {
+          if (!next[v.token]) {
+            next[v.token] = suggestSampleValue(v.key, 'normal', v.maxLength);
+          }
+        }
+        return next;
+      });
+    }
+  };
+
+  const handleLoadVariablesTemplate = () => {
+    const varsTpl = ZPL_TEMPLATES.find((t) => t.id === 'wms-volume-vars');
+    if (varsTpl) {
+      handleSelectTemplate(varsTpl);
+    }
+  };
+
+  const handleChangeVariableValue = (token: string, nextVal: string) => {
+    // Prevent newlines in variable test values so line mapping stays 1:1 with raw ZPL
+    const sanitized = nextVal.replace(/[\r\n]+/g, ' ');
+    setVariableValues((prev) => ({ ...prev, [token]: sanitized }));
+  };
+
+  const handleFillSampleVariables = (mode: 'normal' | 'stress') => {
+    setVariablesEnabled(true);
+    setVariableValues((prev) => {
+      const next = { ...prev };
+      for (const v of detectedVariables) {
+        next[v.token] = suggestSampleValue(v.key, mode, v.maxLength);
+      }
+      return next;
+    });
+  };
+
+  const handleClearVariables = () => {
+    setVariableValues((prev) => {
+      const next = { ...prev };
+      for (const v of detectedVariables) {
+        delete next[v.token];
+      }
+      return next;
+    });
+  };
+
+  const handleInspectFieldLine = (line: number) => {
+    setJumpToLineRequest({ line, seq: ++jumpSeqRef.current });
+    setMobileTab('editor');
   };
 
   const handleInsertSnippet = (snippet: string) => {
@@ -487,7 +601,9 @@ export default function App() {
   const getPagePngBlob = useCallback(
     async (pageIndex: number): Promise<Blob | null> => {
       if (config.engine === 'labelary') {
-        const src = labelaryPages[pageIndex] ?? (pageIndex === config.labelIndex ? labelaryImageUrl : null);
+        const src =
+          labelaryPages[pageIndex] ??
+          (pageIndex === config.labelIndex ? labelaryImageUrl : null);
         if (!src) return null;
         const res = await fetch(src);
         return await res.blob();
@@ -502,11 +618,18 @@ export default function App() {
       await drawDataUrlToCanvas(offscreen, dataUrl, config.rotation);
       return await new Promise<Blob | null>((resolve) => offscreen.toBlob(resolve, 'image/png'));
     },
-    [config.engine, config.labelIndex, config.rotation, labelaryImageUrl, labelaryPages, zebrashPages]
+    [
+      config.engine,
+      config.labelIndex,
+      config.rotation,
+      labelaryImageUrl,
+      labelaryPages,
+      zebrashPages,
+    ]
   );
 
   const handleDownloadPagePng = async (pageIndex: number) => {
-    if (!zpl.trim()) return;
+    if (!effectiveZpl.trim()) return;
     const blob = await getPagePngBlob(pageIndex);
     if (!blob) return;
     const url = URL.createObjectURL(blob);
@@ -535,7 +658,7 @@ export default function App() {
   };
 
   const handleDownloadPdf = async () => {
-    if (!zpl.trim()) return;
+    if (!effectiveZpl.trim()) return;
 
     if (config.engine === 'labelary') {
       try {
@@ -543,7 +666,7 @@ export default function App() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            zpl,
+            zpl: effectiveZpl,
             dpmm: config.dpmm,
             widthIn: toInches(config.width, config.unit),
             heightIn: toInches(config.height, config.unit),
@@ -610,7 +733,7 @@ export default function App() {
   };
 
   const handlePrintLabel = async () => {
-    if (!zpl.trim()) return;
+    if (!effectiveZpl.trim()) return;
 
     const indicesToPrint =
       config.viewMode === 'list' && totalLabels > 1
@@ -980,9 +1103,21 @@ export default function App() {
             value={zpl}
             onChange={setZpl}
             onFormat={() => setZpl((prev) => formatZpl(prev))}
-            warnings={localWarnings}
+            warnings={validationWarnings}
             fieldCount={fieldCount}
             labelCount={totalLabels}
+            variables={detectedVariables}
+            directives={detectedDirectives}
+            variableValues={variableValues}
+            variablesEnabled={variablesEnabled}
+            onChangeVariableValue={handleChangeVariableValue}
+            onToggleVariablesEnabled={setVariablesEnabled}
+            onFillSampleVariables={handleFillSampleVariables}
+            onClearVariables={handleClearVariables}
+            onLoadVariablesTemplate={handleLoadVariablesTemplate}
+            activeLine={editorCursorLine}
+            jumpToLineRequest={jumpToLineRequest}
+            onCursorLineChange={setEditorCursorLine}
           />
         </div>
 
@@ -1002,6 +1137,16 @@ export default function App() {
             widthDots={widthDots}
             heightDots={heightDots}
             hasZplContent={zpl.trim().length > 0}
+            fields={activeParsedLabel?.fields ?? []}
+            printOrientation={activeParsedLabel?.printOrientation ?? 'N'}
+            highlightedLine={editorCursorLine}
+            inspectorEnabled={inspectorEnabled}
+            onToggleInspector={() => setInspectorEnabled((v) => !v)}
+            onInspectFieldLine={handleInspectFieldLine}
+            showSafeMargin={showSafeMargin}
+            safeMarginMm={safeMarginMm}
+            onToggleSafeMargin={() => setShowSafeMargin((v) => !v)}
+            onChangeSafeMarginMm={setSafeMarginMm}
             onChangeLabelIndex={(idx) =>
               setConfig((prev) => ({ ...prev, labelIndex: idx }))
             }

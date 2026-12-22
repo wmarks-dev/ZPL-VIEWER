@@ -36,6 +36,13 @@ export function DrawerModal({
 }: DrawerModalProps) {
   const [searchRef, setSearchRef] = useState('');
   const [draftName, setDraftName] = useState('');
+  const [templateCategory, setTemplateCategory] = useState<string>('Todos');
+
+  const templateCategories = ['Todos', ...Array.from(new Set(ZPL_TEMPLATES.map((t) => t.category)))];
+  const filteredTemplates =
+    templateCategory === 'Todos'
+      ? ZPL_TEMPLATES
+      : ZPL_TEMPLATES.filter((t) => t.category === templateCategory);
 
   // Image-to-ZPL state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -145,8 +152,36 @@ export function DrawerModal({
               <p className="text-sm text-slate-600 dark:text-slate-400">
                 Selecione um modelo para carregar o código ZPL e ajustar automaticamente o tamanho da etiqueta.
               </p>
+
+              {/* Category Filter Bar */}
+              <div
+                role="tablist"
+                aria-label="Filtrar modelos por categoria"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {templateCategories.map((cat) => {
+                  const active = templateCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setTemplateCategory(cat)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                        active
+                          ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
+                          : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  );
+                })}
+              </div>
+
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                {ZPL_TEMPLATES.map((tpl) => (
+                {filteredTemplates.map((tpl) => (
                   <div
                     key={tpl.id}
                     className="p-4 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
@@ -154,7 +189,9 @@ export function DrawerModal({
                     <div className="flex items-start justify-between gap-4">
                       <div className="min-w-0">
                         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                          <span>{tpl.category}</span>
+                          <span className="font-medium text-blue-700 dark:text-blue-400">
+                            {tpl.category}
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">
                             {tpl.width} × {tpl.height} {tpl.unit}

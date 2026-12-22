@@ -1,14 +1,24 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
+  Braces,
   Check,
+  Code2,
   Copy,
   FileUp,
   Info,
+  RotateCcw,
+  Sparkles,
   Trash2,
   Wand2,
 } from 'lucide-react';
-import type { ZplWarning } from '../zpl/types';
+import type { WmsVariable, ZplWarning } from '../zpl/types';
+
+export interface LineJumpRequest {
+  line: number;
+  seq: number;
+}
 
 interface ZplEditorProps {
   value: string;
@@ -17,6 +27,40 @@ interface ZplEditorProps {
   warnings: ZplWarning[];
   fieldCount: number;
   labelCount: number;
+  // WMS Variable Simulator props
+  variables: WmsVariable[];
+  directives: string[];
+  variableValues: Record<string, string>;
+  variablesEnabled: boolean;
+  onChangeVariableValue: (token: string, nextVal: string) => void;
+  onToggleVariablesEnabled: (enabled: boolean) => void;
+  onFillSampleVariables: (mode: 'normal' | 'stress') => void;
+  onClearVariables: () => void;
+  onLoadVariablesTemplate: () => void;
+  // Bidirectional Inspector & Diagnostics jump props
+  activeLine: number | null;
+  jumpToLineRequest: LineJumpRequest | null;
+  onCursorLineChange: (line: number | null) => void;
+}
+
+function getLineOffsetRange(text: string, targetLine: number): { start: number; end: number } {
+  const lines = text.split('\n');
+  const clamped = Math.max(1, Math.min(targetLine, lines.length));
+  let start = 0;
+  for (let i = 0; i < clamped - 1; i++) {
+    start += lines[i].length + 1;
+  }
+  const end = start + (lines[clamped - 1]?.length ?? 0);
+  return { start, end };
+}
+
+function getLineFromOffset(text: string, offset: number): number {
+  let line = 1;
+  const limit = Math.min(offset, text.length);
+  for (let i = 0; i < limit; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
 }
 
 export function ZplEditor({
@@ -26,6 +70,18 @@ export function ZplEditor({
   warnings,
   fieldCount,
   labelCount,
+  variables,
+  directives,
+  variableValues,
+  variablesEnabled,
+  onChangeVariableValue,
+  onToggleVariablesEnabled,
+  onFillSampleVariables,
+  onClearVariables,
+  onLoadVariablesTemplate,
+  activeLine,
+  jumpToLineRequest,
+  onCursorLineChange,
 }: ZplEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
@@ -33,16 +89,84 @@ export function ZplEditor({
   const [copied, setCopied] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [showWarnings, setShowWarnings] = useState(false);
+  const [editorTab, setEditorTab] = useState<'code' | 'variables'>('code');
 
   const lineNumbers = useMemo(() => {
     const count = Math.max(1, value.split('\n').length);
     return Array.from({ length: count }, (_, idx) => idx + 1);
   }, [value]);
 
+  const warningStats = useMemo(() => {
+    let errors = 0;
+    let warns = 0;
+    let infos = 0;
+    for (const w of warnings) {
+      if (w.severity === 'error') errors++;
+      else if (w.severity === 'warning') warns++;
+      else infos++;
+    }
+    return { errors, warns, infos };
+  }, [warnings]);
+
+  const filledVariableCount = useMemo(
+    () => variables.filter((v) => (variableValues[v.token] ?? '').trim().length > 0).length,
+    [variables, variableValues]
+  );
+
+  // Jump to and select exact ZPL line when requested from Visual Inspector or Diagnostics
+  useEffect(() => {
+    if (!jumpToLineRequest) return;
+    setEditorTab('code');
+
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      const { start, end } = getLineOffsetRange(value, jumpToLineRequest.line);
+      textarea.focus();
+      textarea.setSelectionRange(start, end);
+
+      // Compute approximate vertical scroll position using 13px * 1.65 = 21.45px line height
+      const lineHeightPx = 21.45;
+      const targetY = Math.max(
+        0,
+        (jumpToLineRequest.line - 1) * lineHeightPx - textarea.clientHeight * 0.35
+      );
+      textarea.scrollTop = targetY;
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = targetY;
+      }
+      onCursorLineChange(jumpToLineRequest.line);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpToLineRequest]);
+
   const handleScroll = () => {
     if (textareaRef.current && gutterRef.current) {
       gutterRef.current.scrollTop = textareaRef.current.scrollTop;
     }
+  };
+
+  const syncCursorLine = (target: HTMLTextAreaElement) => {
+    const line = getLineFromOffset(target.value, target.selectionStart ?? 0);
+    onCursorLineChange(line);
+  };
+
+  const jumpToLineLocally = (line: number) => {
+    setEditorTab('code');
+    requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      const { start, end } = getLineOffsetRange(value, line);
+      textarea.focus();
+      textarea.setSelectionRange(start, end);
+      const lineHeightPx = 21.45;
+      const targetY = Math.max(0, (line - 1) * lineHeightPx - textarea.clientHeight * 0.35);
+      textarea.scrollTop = targetY;
+      if (gutterRef.current) {
+        gutterRef.current.scrollTop = targetY;
+      }
+      onCursorLineChange(line);
+    });
   };
 
   const handleCopy = async () => {
@@ -51,7 +175,6 @@ export function ZplEditor({
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard API fallback
       if (textareaRef.current) {
         textareaRef.current.select();
         document.execCommand('copy');
@@ -99,6 +222,9 @@ export function ZplEditor({
     }
   };
 
+  const hasErrors = warningStats.errors > 0;
+  const hasWarns = warningStats.warns > 0;
+
   return (
     <section
       aria-label="Editor de código ZPL"
@@ -113,31 +239,63 @@ export function ZplEditor({
       }`}
     >
       {/* Editor Header Toolbar */}
-      <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#12171E]">
-        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
-          <span className="font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap shrink-0">
-            Código ZPL
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
-            {lineNumbers.length} {lineNumbers.length === 1 ? 'linha' : 'linhas'}
-          </span>
-          <span aria-hidden="true" className="hidden sm:inline">
-            ·
-          </span>
-          <span className="hidden sm:inline font-mono tabular-nums whitespace-nowrap shrink-0">
-            {fieldCount} {fieldCount === 1 ? 'campo' : 'campos'}
-          </span>
-          {labelCount > 1 && (
-            <>
-              <span aria-hidden="true" className="hidden sm:inline">
-                ·
+      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#12171E]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {/* Segmented Switcher: Código ZPL | Variáveis WMS */}
+          <div
+            role="tablist"
+            aria-label="Modo do painel do editor"
+            className="inline-flex items-center p-0.5 bg-slate-200/80 dark:bg-slate-800 rounded-md shrink-0"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={editorTab === 'code'}
+              onClick={() => setEditorTab('code')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                editorTab === 'code'
+                  ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Code2 className="w-3.5 h-3.5" />
+              <span>Código ZPL</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={editorTab === 'variables'}
+              onClick={() => setEditorTab('variables')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                editorTab === 'variables'
+                  ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Braces className="w-3.5 h-3.5" />
+              <span>
+                Variáveis{variables.length > 0 ? ` (${variables.length})` : ''}
               </span>
-              <span className="hidden sm:inline font-mono tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap shrink-0">
-                {labelCount} etiquetas
-              </span>
-            </>
-          )}
+            </button>
+          </div>
+
+          <div className="hidden xl:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 min-w-0 truncate">
+            <span className="font-mono tabular-nums whitespace-nowrap">
+              {lineNumbers.length}L
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums whitespace-nowrap">
+              {fieldCount} {fieldCount === 1 ? 'campo' : 'campos'}
+            </span>
+            {labelCount > 1 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                  {labelCount} etq.
+                </span>
+              </>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -152,34 +310,34 @@ export function ZplEditor({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             title="Abrir arquivo .zpl, .txt ou .prn"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FileUp className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Abrir</span>
+            <span className="hidden 2xl:inline">Abrir</span>
           </button>
 
           <button
             type="button"
             onClick={onFormat}
             title="Formatar e organizar comandos ZPL em linhas"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Wand2 className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">Formatar</span>
+            <span className="hidden 2xl:inline">Formatar</span>
           </button>
 
           <button
             type="button"
             onClick={handleCopy}
-            title="Copiar código ZPL"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            title="Copiar código ZPL original"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             {copied ? (
               <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
-            <span className="hidden xl:inline">{copied ? 'Copiado' : 'Copiar'}</span>
+            <span className="hidden 2xl:inline">{copied ? 'Copiado' : 'Copiar'}</span>
           </button>
 
           <button
@@ -193,73 +351,309 @@ export function ZplEditor({
         </div>
       </div>
 
-      {/* Code Area with Synced Line Gutter */}
-      <div className="relative flex flex-1 min-h-0 overflow-hidden">
-        <div
-          ref={gutterRef}
-          aria-hidden="true"
-          className="select-none overflow-hidden py-4 pl-3 pr-3 text-right font-mono text-[12px] leading-[1.65] tabular-nums text-slate-400 dark:text-slate-600 bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
-        >
-          {lineNumbers.map((num) => (
-            <div key={num}>{num}</div>
-          ))}
-        </div>
-
-        <textarea
-          ref={textareaRef}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onScroll={handleScroll}
-          onKeyDown={handleKeyDown}
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          placeholder="Cole seu código ZPL aqui (ex: ^XA ^FO40,40 ^A0N,40,40 ^FDOlá Mundo^FS ^XZ) ou arraste um arquivo .zpl..."
-          className="studio-scroll flex-1 w-full h-full resize-none py-4 px-4 font-mono text-[13px] leading-[1.65] text-slate-800 dark:text-slate-100 bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto"
-        />
-
-        {isDragging && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-blue-600/10 backdrop-blur-[1px]">
-            <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border border-blue-600 rounded-lg text-sm font-medium text-blue-700 dark:text-blue-300 shadow-sm">
-              Solte o arquivo .zpl ou .txt para importar
-            </div>
+      {/* Main Content Area: Code Editor OR WMS Variable Simulator */}
+      {editorTab === 'code' ? (
+        <div className="relative flex flex-1 min-h-0 overflow-hidden">
+          <div
+            ref={gutterRef}
+            aria-hidden="true"
+            className="select-none overflow-hidden py-4 pl-2 pr-2.5 text-right font-mono text-[12px] leading-[1.65] tabular-nums text-slate-400 dark:text-slate-600 bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
+          >
+            {lineNumbers.map((num) => (
+              <div
+                key={num}
+                className={
+                  activeLine === num
+                    ? 'text-blue-700 dark:text-blue-400 font-semibold'
+                    : undefined
+                }
+              >
+                {num}
+              </div>
+            ))}
           </div>
-        )}
-      </div>
 
-      {/* Collapsible Diagnostics Bar (only when warnings exist) */}
+          <textarea
+            ref={textareaRef}
+            value={value}
+            onChange={(e) => {
+              onChange(e.target.value);
+              syncCursorLine(e.target);
+            }}
+            onClick={(e) => syncCursorLine(e.currentTarget)}
+            onKeyUp={(e) => syncCursorLine(e.currentTarget)}
+            onSelect={(e) => syncCursorLine(e.currentTarget)}
+            onScroll={handleScroll}
+            onKeyDown={handleKeyDown}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            placeholder="Cole seu código ZPL aqui (ex: ^XA ^FO40,40 ^A0N,40,40 ^FDOlá Mundo^FS ^XZ) ou arraste um arquivo .zpl..."
+            className="studio-scroll flex-1 w-full h-full resize-none py-4 px-4 font-mono text-[13px] leading-[1.65] text-slate-800 dark:text-slate-100 bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto"
+          />
+
+          {isDragging && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-blue-600/10 backdrop-blur-[1px]">
+              <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border border-blue-600 rounded-lg text-sm font-medium text-blue-700 dark:text-blue-300 shadow-sm">
+                Solte o arquivo .zpl ou .txt para importar
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-[#161B22]">
+          {variables.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-center p-8 max-w-sm mx-auto">
+              <Braces className="w-7 h-7 text-slate-400 dark:text-slate-500 mb-3" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Nenhuma variável WMS detectada
+              </h3>
+              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                O simulador identifica automaticamente variáveis dentro de{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">^FD</code> nos formatos{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">~lpn,30~</code> (JDA/Blue Yonder),{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">{'{{CAMPO}}'}</code>,{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">{'{SKU}'}</code>,{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">@LOTE@</code>,{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">%PEDIDO%</code>,{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">$CAMPO$</code> e{' '}
+                <code className="font-mono text-slate-800 dark:text-slate-200">{'<<CAMPO>>'}</code>.
+              </p>
+              <button
+                type="button"
+                onClick={onLoadVariablesTemplate}
+                className="mt-4 px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              >
+                Carregar modelo WMS com variáveis
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* Simulator Controls Bar */}
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/50 dark:bg-[#12171E]">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={variablesEnabled}
+                      onChange={(e) => onToggleVariablesEnabled(e.target.checked)}
+                      className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    Simular valores na prévia sem alterar o ZPL
+                  </label>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                    {filledVariableCount}/{variables.length} preenchidas
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onFillSampleVariables('normal')}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                    Preencher exemplo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onFillSampleVariables('stress')}
+                    title="Preenche nomes e endereços extensos para testar estouro de linha e sobreposição"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-950/50 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Pior caso (texto longo)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onClearVariables}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restaurar
+                  </button>
+                </div>
+              </div>
+
+              {/* JDA / WMS Header Directives notice */}
+              {directives.length > 0 && (
+                <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0D1117] text-[11px] text-slate-600 dark:text-slate-400">
+                  Diretiva WMS ignorada na prévia (mantida no código):{' '}
+                  <code className="font-mono text-slate-800 dark:text-slate-200">
+                    {directives.join(', ')}
+                  </code>
+                </div>
+              )}
+
+              {/* Variables Input List */}
+              <div className="flex-1 overflow-y-auto studio-scroll divide-y divide-slate-200/80 dark:divide-slate-800">
+                {variables.map((v) => {
+                  const currentVal = variableValues[v.token] ?? '';
+                  const overMax =
+                    v.maxLength !== undefined && currentVal.length > v.maxLength;
+                  return (
+                    <div key={v.token} className="px-4 py-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <code className="font-mono font-medium text-blue-700 dark:text-blue-400 truncate">
+                          {v.token}
+                        </code>
+                        <span
+                          className={`font-mono tabular-nums text-[11px] shrink-0 ${
+                            overMax
+                              ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {v.occurrences}× ·{' '}
+                          {v.maxLength !== undefined
+                            ? `${currentVal.length}/${v.maxLength} car.`
+                            : `${currentVal.length} car.`}
+                        </span>
+                      </div>
+                      <input
+                        type="text"
+                        value={currentVal}
+                        onChange={(e) => onChangeVariableValue(v.token, e.target.value)}
+                        placeholder={`Valor de teste para ${v.key}...`}
+                        className={`w-full px-3 py-1.5 text-xs font-mono bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 ${
+                          overMax
+                            ? 'border-amber-400 dark:border-amber-700'
+                            : 'border-slate-300 dark:border-slate-700'
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Active Simulation / Detected Variables Notice Strip when in Code view */}
+      {editorTab === 'code' && variables.length > 0 && (
+        <div className="flex items-center justify-between gap-2 px-4 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-blue-50/70 dark:bg-blue-950/25 text-xs text-blue-800 dark:text-blue-300">
+          <span className="truncate">
+            {variablesEnabled && filledVariableCount > 0
+              ? `Simulando ${filledVariableCount} de ${variables.length} ${
+                  variables.length === 1 ? 'variável' : 'variáveis'
+                } na prévia (código original preservado)`
+              : `${variables.length} ${
+                  variables.length === 1 ? 'variável WMS detectada' : 'variáveis WMS detectadas'
+                } (${variables
+                  .slice(0, 2)
+                  .map((v) => v.token)
+                  .join(', ')}${variables.length > 2 ? '…' : ''})`}
+          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            {filledVariableCount === 0 && (
+              <button
+                type="button"
+                onClick={() => onFillSampleVariables('normal')}
+                className="font-medium underline underline-offset-2 whitespace-nowrap hover:text-blue-950 dark:hover:text-blue-200"
+              >
+                Simular exemplo
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditorTab('variables')}
+              className="font-medium underline underline-offset-2 whitespace-nowrap hover:text-blue-950 dark:hover:text-blue-200"
+            >
+              {filledVariableCount > 0 ? 'Editar valores' : 'Abrir variáveis'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Collapsible Diagnostics Bar (clickable items jump to ZPL line) */}
       {warnings.length > 0 && (
-        <div className="border-t border-slate-200 dark:border-slate-800 bg-amber-50/70 dark:bg-amber-950/20">
+        <div
+          className={`border-t border-slate-200 dark:border-slate-800 ${
+            hasErrors
+              ? 'bg-red-50/75 dark:bg-red-950/25'
+              : hasWarns
+                ? 'bg-amber-50/75 dark:bg-amber-950/20'
+                : 'bg-slate-50 dark:bg-slate-900/40'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setShowWarnings((prev) => !prev)}
-            className="w-full flex items-center justify-between px-4 py-2 text-xs text-amber-800 dark:text-amber-300 hover:bg-amber-100/60 dark:hover:bg-amber-950/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600"
+            className={`w-full flex items-center justify-between px-4 py-2 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600 ${
+              hasErrors
+                ? 'text-red-800 dark:text-red-300 hover:bg-red-100/60 dark:hover:bg-red-950/40'
+                : hasWarns
+                  ? 'text-amber-800 dark:text-amber-300 hover:bg-amber-100/60 dark:hover:bg-amber-950/40'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+            }`}
           >
-            <span className="inline-flex items-center gap-2 font-medium">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              {warnings.length}{' '}
-              {warnings.length === 1 ? 'aviso de validação ZPL' : 'avisos de validação ZPL'}
+            <span className="inline-flex items-center gap-2 font-medium min-w-0 truncate">
+              {hasErrors ? (
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              ) : hasWarns ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Info className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {warningStats.errors > 0 &&
+                  `${warningStats.errors} ${warningStats.errors === 1 ? 'erro' : 'erros'}`}
+                {warningStats.errors > 0 && (warningStats.warns > 0 || warningStats.infos > 0)
+                  ? ' · '
+                  : ''}
+                {warningStats.warns > 0 &&
+                  `${warningStats.warns} ${warningStats.warns === 1 ? 'aviso' : 'avisos'}`}
+                {warningStats.warns > 0 && warningStats.infos > 0 ? ' · ' : ''}
+                {warningStats.infos > 0 &&
+                  `${warningStats.infos} ${warningStats.infos === 1 ? 'alerta de margem' : 'alertas de margem'}`}
+              </span>
             </span>
-            <span className="text-[11px] underline underline-offset-2">
+            <span className="text-[11px] underline underline-offset-2 whitespace-nowrap shrink-0 ml-2">
               {showWarnings ? 'Ocultar' : 'Ver detalhes'}
             </span>
           </button>
 
           {showWarnings && (
-            <ul className="max-h-36 overflow-y-auto studio-scroll divide-y divide-amber-200/60 dark:divide-amber-900/40 px-4 pb-2">
-              {warnings.map((w, idx) => (
-                <li
-                  key={`${w.message}-${idx}`}
-                  className="py-1.5 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200"
-                >
-                  {w.severity === 'info' ? (
-                    <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  )}
-                  <span>{w.message}</span>
-                </li>
-              ))}
+            <ul className="max-h-40 overflow-y-auto studio-scroll divide-y divide-slate-200/70 dark:divide-slate-800/80 px-2 pb-2">
+              {warnings.map((w, idx) => {
+                const Icon =
+                  w.severity === 'error'
+                    ? AlertCircle
+                    : w.severity === 'warning'
+                      ? AlertTriangle
+                      : Info;
+                const tone =
+                  w.severity === 'error'
+                    ? 'text-red-800 dark:text-red-300'
+                    : w.severity === 'warning'
+                      ? 'text-amber-900 dark:text-amber-200'
+                      : 'text-slate-700 dark:text-slate-300';
+
+                return (
+                  <li key={`${w.message}-${idx}`}>
+                    {w.line ? (
+                      <button
+                        type="button"
+                        onClick={() => jumpToLineLocally(w.line!)}
+                        title={`Ir para a linha ${w.line} no editor`}
+                        className={`w-full text-left px-2 py-1.5 rounded flex items-start gap-2 text-xs hover:bg-black/5 dark:hover:bg-white/5 transition-colors ${tone}`}
+                      >
+                        <Icon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                        <span className="flex-1">{w.message}</span>
+                        <span className="font-mono text-[10px] opacity-75 whitespace-nowrap shrink-0 mt-0.5">
+                          Ir L{w.line}
+                        </span>
+                      </button>
+                    ) : (
+                      <div className={`px-2 py-1.5 flex items-start gap-2 text-xs ${tone}`}>
+                        <Icon className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                        <span>{w.message}</span>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
