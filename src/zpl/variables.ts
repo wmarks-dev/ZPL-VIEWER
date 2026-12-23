@@ -319,3 +319,23 @@ export function prepareZplForRendering(
     }
   );
 }
+
+/**
+ * Generates a multi-label ZPL stream by rendering the template once per Excel row
+ * (capped at maxRows to keep rendering responsive in both local WASM and Labelary API).
+ */
+export function prepareBatchZplForRendering(
+  rawZpl: string,
+  baseValues: Record<string, string>,
+  rows: Record<string, string>[],
+  enabled: boolean,
+  maxRows = 50
+): string {
+  if (!rawZpl || !enabled || rows.length === 0) {
+    return prepareZplForRendering(rawZpl, baseValues, enabled);
+  }
+  const limited = rows.slice(0, maxRows);
+  return limited
+    .map((row) => prepareZplForRendering(rawZpl, { ...baseValues, ...row }, true))
+    .join('\n\n');
+}

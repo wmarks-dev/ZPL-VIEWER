@@ -18,6 +18,7 @@ import { validateParsedLabel } from './zpl/validator';
 import {
   extractWmsDirectives,
   extractWmsVariables,
+  prepareBatchZplForRendering,
   prepareZplForRendering,
   suggestSampleValue,
 } from './zpl/variables';
@@ -126,11 +127,14 @@ export default function App() {
     return false;
   });
 
-  // WMS Variable Simulator state
+  // WMS Variable Simulator & Excel spreadsheet batch state
   const [variableValues, setVariableValues] = useState<Record<string, string>>(
     loadInitialVariableValues
   );
   const [variablesEnabled, setVariablesEnabled] = useState<boolean>(true);
+  const [excelRows, setExcelRows] = useState<Record<string, string>[]>([]);
+  const [excelRowIndex, setExcelRowIndex] = useState<number>(0);
+  const [excelBatchMode, setExcelBatchMode] = useState<boolean>(false);
 
   // Visual Inspector & Safe Margin state
   const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(false);
@@ -205,14 +209,28 @@ export default function App() {
   // Extract WMS variables & JDA directives from raw ZPL and build ZPL-safe rendered output
   const detectedVariables = useMemo(() => extractWmsVariables(zpl), [zpl]);
   const detectedDirectives = useMemo(() => extractWmsDirectives(zpl), [zpl]);
-  const effectiveZpl = useMemo(
+
+  // Single-row effective ZPL preserves 1:1 line numbering with raw ZPL for Inspector & Validator
+  const singleEffectiveZpl = useMemo(
     () => prepareZplForRendering(zpl, variableValues, variablesEnabled),
     [zpl, variableValues, variablesEnabled]
   );
 
-  // Parse effective ZPL locally for live field counts, inspector bboxes, GS1/margin validation & canvas fallback
-  // Note: prepareZplForRendering preserves 1:1 line numbering with raw ZPL.
+  // Batch effective ZPL renders one label per pasted Excel row when batch mode is enabled
+  const effectiveZpl = useMemo(() => {
+    if (excelBatchMode && excelRows.length > 1) {
+      return prepareBatchZplForRendering(zpl, variableValues, excelRows, variablesEnabled);
+    }
+    return singleEffectiveZpl;
+  }, [zpl, variableValues, variablesEnabled, excelBatchMode, excelRows, singleEffectiveZpl]);
+
+  // Parse effective ZPL locally for fallback rendering & total label count
   const parsedLabels = useMemo(() => parseZplStream(effectiveZpl), [effectiveZpl]);
+  // Parse single-row effective ZPL for exact 1:1 line mapping in Inspector & Validator
+  const singleParsedLabels = useMemo(
+    () => (excelBatchMode && excelRows.length > 1 ? parseZplStream(singleEffectiveZpl) : parsedLabels),
+    [excelBatchMode, excelRows.length, singleEffectiveZpl, parsedLabels]
+  );
 
   const widthMm = useMemo(() => toMm(config.width, config.unit), [config.width, config.unit]);
   const heightMm = useMemo(() => toMm(config.height, config.unit), [config.height, config.unit]);
@@ -239,10 +257,11 @@ export default function App() {
   }, [totalLabels, config.labelIndex]);
 
   const activeParsedLabel = useMemo(() => {
-    if (parsedLabels.length === 0) return null;
-    const idx = Math.min(config.labelIndex, parsedLabels.length - 1);
-    return parsedLabels[idx] ?? null;
-  }, [parsedLabels, config.labelIndex]);
+    const source = singleParsedLabels;
+    if (source.length === 0) return null;
+    const idx = Math.min(config.labelIndex, source.length - 1);
+    return source[idx] ?? null;
+  }, [singleParsedLabels, config.labelIndex]);
 
   const fieldCount = activeParsedLabel?.fields.length ?? 0;
 
@@ -516,10 +535,19 @@ export default function App() {
     // Prevent newlines in variable test values so line mapping stays 1:1 with raw ZPL
     const sanitized = nextVal.replace(/[\r\n]+/g, ' ');
     setVariableValues((prev) => ({ ...prev, [token]: sanitized }));
+    // Keep current Excel row synced if user tweaks a cell manually
+    if (excelRows.length > 0) {
+      setExcelRows((prev) =>
+        prev.map((row, idx) => (idx === excelRowIndex ? { ...row, [token]: sanitized } : row))
+      );
+    }
   };
 
   const handleFillSampleVariables = (mode: 'normal' | 'stress') => {
     setVariablesEnabled(true);
+    setExcelRows([]);
+    setExcelRowIndex(0);
+    setExcelBatchMode(false);
     setVariableValues((prev) => {
       const next = { ...prev };
       for (const v of detectedVariables) {
@@ -530,6 +558,9 @@ export default function App() {
   };
 
   const handleClearVariables = () => {
+    setExcelRows([]);
+    setExcelRowIndex(0);
+    setExcelBatchMode(false);
     setVariableValues((prev) => {
       const next = { ...prev };
       for (const v of detectedVariables) {
@@ -537,6 +568,44 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleApplyExcelRows = (rows: Record<string, string>[], enableBatch: boolean) => {
+    if (rows.length === 0) return;
+    setVariablesEnabled(true);
+    setExcelRows(rows);
+    setExcelRowIndex(0);
+    const shouldBatch = enableBatch && rows.length > 1;
+    setExcelBatchMode(shouldBatch);
+    setVariableValues((prev) => ({ ...prev, ...rows[0] }));
+    if (shouldBatch) {
+      setConfig((prev) => ({ ...prev, labelIndex: 0, viewMode: 'list' }));
+    }
+  };
+
+  const handleChangeExcelRowIndex = (nextIdx: number) => {
+    if (nextIdx < 0 || nextIdx >= excelRows.length) return;
+    setExcelRowIndex(nextIdx);
+    setVariableValues((prev) => ({ ...prev, ...excelRows[nextIdx] }));
+    if (excelBatchMode) {
+      setConfig((prev) => ({ ...prev, labelIndex: nextIdx }));
+    }
+  };
+
+  const handleToggleExcelBatchMode = (enabled: boolean) => {
+    setExcelBatchMode(enabled);
+    setConfig((prev) => ({
+      ...prev,
+      labelIndex: enabled ? excelRowIndex : 0,
+      viewMode: enabled && excelRows.length > 1 ? 'list' : 'single',
+    }));
+  };
+
+  const handleClearExcelRows = () => {
+    setExcelRows([]);
+    setExcelRowIndex(0);
+    setExcelBatchMode(false);
+    setConfig((prev) => ({ ...prev, labelIndex: 0, viewMode: 'single' }));
   };
 
   const handleInspectFieldLine = (line: number) => {
@@ -1115,6 +1184,13 @@ export default function App() {
             onFillSampleVariables={handleFillSampleVariables}
             onClearVariables={handleClearVariables}
             onLoadVariablesTemplate={handleLoadVariablesTemplate}
+            excelRows={excelRows}
+            excelRowIndex={excelRowIndex}
+            excelBatchMode={excelBatchMode}
+            onApplyExcelRows={handleApplyExcelRows}
+            onChangeExcelRowIndex={handleChangeExcelRowIndex}
+            onToggleExcelBatchMode={handleToggleExcelBatchMode}
+            onClearExcelRows={handleClearExcelRows}
             activeLine={editorCursorLine}
             jumpToLineRequest={jumpToLineRequest}
             onCursorLineChange={setEditorCursorLine}

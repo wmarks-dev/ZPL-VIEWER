@@ -4,15 +4,24 @@ import {
   AlertTriangle,
   Braces,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   Copy,
   FileUp,
   Info,
+  Layers,
   RotateCcw,
   Sparkles,
+  Table2,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
+import {
+  buildExcelHeaderTsv,
+  parseExcelToVariableRows,
+} from '../zpl/excelImport';
 import type { WmsVariable, ZplWarning } from '../zpl/types';
 
 export interface LineJumpRequest {
@@ -37,6 +46,14 @@ interface ZplEditorProps {
   onFillSampleVariables: (mode: 'normal' | 'stress') => void;
   onClearVariables: () => void;
   onLoadVariablesTemplate: () => void;
+  // Excel copy-paste & batch props
+  excelRows: Record<string, string>[];
+  excelRowIndex: number;
+  excelBatchMode: boolean;
+  onApplyExcelRows: (rows: Record<string, string>[], enableBatch: boolean) => void;
+  onChangeExcelRowIndex: (index: number) => void;
+  onToggleExcelBatchMode: (enabled: boolean) => void;
+  onClearExcelRows: () => void;
   // Bidirectional Inspector & Diagnostics jump props
   activeLine: number | null;
   jumpToLineRequest: LineJumpRequest | null;
@@ -79,6 +96,13 @@ export function ZplEditor({
   onFillSampleVariables,
   onClearVariables,
   onLoadVariablesTemplate,
+  excelRows,
+  excelRowIndex,
+  excelBatchMode,
+  onApplyExcelRows,
+  onChangeExcelRowIndex,
+  onToggleExcelBatchMode,
+  onClearExcelRows,
   activeLine,
   jumpToLineRequest,
   onCursorLineChange,
@@ -90,6 +114,62 @@ export function ZplEditor({
   const [isDragging, setIsDragging] = useState(false);
   const [showWarnings, setShowWarnings] = useState(false);
   const [editorTab, setEditorTab] = useState<'code' | 'variables'>('code');
+  const [showExcelPaste, setShowExcelPaste] = useState(false);
+  const [excelRawText, setExcelRawText] = useState('');
+  const [copiedExcelHeader, setCopiedExcelHeader] = useState(false);
+  const [excelToast, setExcelToast] = useState<string | null>(null);
+
+  const excelPreview = useMemo(() => {
+    if (!excelRawText.trim()) return null;
+    return parseExcelToVariableRows(excelRawText, variables);
+  }, [excelRawText, variables]);
+
+  const handleCopyExcelHeader = async () => {
+    const tsv = buildExcelHeaderTsv(variables);
+    if (!tsv) return;
+    try {
+      await navigator.clipboard.writeText(tsv);
+      setCopiedExcelHeader(true);
+      setTimeout(() => setCopiedExcelHeader(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleConfirmExcelImport = (enableBatch: boolean) => {
+    if (!excelPreview || excelPreview.rows.length === 0) return;
+    onApplyExcelRows(excelPreview.rows, enableBatch);
+    setExcelRawText('');
+    setShowExcelPaste(false);
+    setExcelToast(
+      excelPreview.rows.length === 1
+        ? `${excelPreview.matchedTokens.length} ${
+            excelPreview.matchedTokens.length === 1 ? 'variável preenchida' : 'variáveis preenchidas'
+          } via Excel`
+        : enableBatch
+          ? `Lote de ${Math.min(excelPreview.rows.length, 50)} etiquetas gerado a partir do Excel`
+          : `${excelPreview.rows.length} linhas carregadas do Excel`
+    );
+    setTimeout(() => setExcelToast(null), 2800);
+  };
+
+  const handleDirectInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData('text/plain');
+    if (!pasted || (!pasted.includes('\t') && !pasted.includes('\n'))) {
+      return; // Normal single-cell paste
+    }
+    const parsed = parseExcelToVariableRows(pasted, variables);
+    if (parsed.rows.length > 0 && parsed.matchedTokens.length > 0) {
+      e.preventDefault();
+      onApplyExcelRows(parsed.rows, parsed.rows.length > 1);
+      setExcelToast(
+        parsed.rows.length === 1
+          ? `${parsed.matchedTokens.length} variáveis coladas do Excel`
+          : `${parsed.rows.length} linhas coladas do Excel (lote ativado)`
+      );
+      setTimeout(() => setExcelToast(null), 2800);
+    }
+  };
 
   const lineNumbers = useMemo(() => {
     const count = Math.max(1, value.split('\n').length);
@@ -449,6 +529,20 @@ export function ZplEditor({
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    onClick={() => setShowExcelPaste((v) => !v)}
+                    aria-expanded={showExcelPaste}
+                    title="Colar tabela ou células copiadas do Excel, Google Sheets ou consulta SQL"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+                      showExcelPaste
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-950/50'
+                    }`}
+                  >
+                    <Table2 className="w-3.5 h-3.5" />
+                    Colar do Excel
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => onFillSampleVariables('normal')}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
                   >
@@ -462,7 +556,7 @@ export function ZplEditor({
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-950/50 rounded-md transition-colors whitespace-nowrap"
                   >
                     <AlertTriangle className="w-3.5 h-3.5" />
-                    Pior caso (texto longo)
+                    Pior caso
                   </button>
                   <button
                     type="button"
@@ -473,7 +567,170 @@ export function ZplEditor({
                     Restaurar
                   </button>
                 </div>
+
+                {excelToast && (
+                  <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    {excelToast}
+                  </p>
+                )}
               </div>
+
+              {/* Inline Excel / Planilha Paste Panel */}
+              {showExcelPaste && (
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-emerald-50/40 dark:bg-emerald-950/15 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Colar dados do Excel / Planilha
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleCopyExcelHeader}
+                        title="Copia os nomes das variáveis separados por TAB para colar na linha 1 do Excel"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline underline-offset-2 whitespace-nowrap"
+                      >
+                        {copiedExcelHeader ? (
+                          <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        {copiedExcelHeader ? 'Cabeçalho copiado' : 'Copiar cabeçalho p/ Excel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowExcelPaste(false)}
+                        aria-label="Fechar importação do Excel"
+                        className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <textarea
+                    value={excelRawText}
+                    onChange={(e) => setExcelRawText(e.target.value)}
+                    rows={4}
+                    autoFocus
+                    placeholder={`Cole células copiadas do Excel (Ctrl+V):\n• Tabela com cabeçalho na 1ª linha (${variables
+                      .slice(0, 3)
+                      .map((v) => v.key)
+                      .join('  ')})\n• 2 colunas (nome do campo + valor)\n• Ou só os valores na ordem da lista (1 ou várias linhas)`}
+                    className="studio-scroll w-full px-3 py-2 text-xs font-mono bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 resize-y"
+                  />
+
+                  {excelPreview && excelPreview.rows.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                          {excelPreview.mode === 'header-table'
+                            ? 'Tabela com cabeçalho'
+                            : excelPreview.mode === 'key-value'
+                              ? 'Par campo / valor'
+                              : 'Mapeamento por ordem'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {excelPreview.matchedTokens.length}{' '}
+                          {excelPreview.matchedTokens.length === 1
+                            ? 'variável reconhecida'
+                            : 'variáveis reconhecidas'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {excelPreview.rowCount}{' '}
+                          {excelPreview.rowCount === 1 ? 'linha' : 'linhas'}
+                        </span>
+                        {excelPreview.unmatchedHeaders.length > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Ignoradas: {excelPreview.unmatchedHeaders.slice(0, 3).join(', ')}
+                              {excelPreview.unmatchedHeaders.length > 3 ? '…' : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmExcelImport(false)}
+                          className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          {excelPreview.rowCount > 1
+                            ? 'Aplicar (navegar linha a linha)'
+                            : 'Aplicar valores'}
+                        </button>
+                        {excelPreview.rowCount > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmExcelImport(true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors whitespace-nowrap"
+                          >
+                            <Layers className="w-3.5 h-3.5" />
+                            Gerar lote ({Math.min(excelPreview.rowCount, 50)} etiquetas)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Multi-Row Excel Navigator & Batch Toggle */}
+              {excelRows.length > 1 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-blue-50/70 dark:bg-blue-950/25 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-medium text-blue-900 dark:text-blue-200">
+                      Planilha:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChangeExcelRowIndex(Math.max(0, excelRowIndex - 1))}
+                      disabled={excelRowIndex <= 0}
+                      aria-label="Linha anterior da planilha"
+                      className="p-0.5 text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-35 rounded"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="font-mono tabular-nums text-blue-900 dark:text-blue-200">
+                      Linha {excelRowIndex + 1} / {excelRows.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeExcelRowIndex(Math.min(excelRows.length - 1, excelRowIndex + 1))
+                      }
+                      disabled={excelRowIndex >= excelRows.length - 1}
+                      aria-label="Próxima linha da planilha"
+                      className="p-0.5 text-blue-800 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 disabled:opacity-35 rounded"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-blue-900 dark:text-blue-200 cursor-pointer whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={excelBatchMode}
+                        onChange={(e) => onToggleExcelBatchMode(e.target.checked)}
+                        className="rounded border-blue-400 text-blue-700 focus:ring-blue-600"
+                      />
+                      Gerar lote ({Math.min(excelRows.length, 50)} etq.)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={onClearExcelRows}
+                      title="Sair do modo planilha"
+                      className="p-1 text-blue-700/70 dark:text-blue-300/70 hover:text-red-600 dark:hover:text-red-400 rounded"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* JDA / WMS Header Directives notice */}
               {directives.length > 0 && (
@@ -514,7 +771,8 @@ export function ZplEditor({
                         type="text"
                         value={currentVal}
                         onChange={(e) => onChangeVariableValue(v.token, e.target.value)}
-                        placeholder={`Valor de teste para ${v.key}...`}
+                        onPaste={handleDirectInputPaste}
+                        placeholder={`Valor para ${v.key} (ou cole células do Excel)...`}
                         className={`w-full px-3 py-1.5 text-xs font-mono bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 ${
                           overMax
                             ? 'border-amber-400 dark:border-amber-700'
