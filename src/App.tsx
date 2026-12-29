@@ -23,6 +23,11 @@ import {
   suggestSampleValue,
 } from './zpl/variables';
 import {
+  buildSampleVelocityJson,
+  isVelocityTemplate,
+  renderVelocityTemplate,
+} from './zpl/velocityEngine';
+import {
   fromInches,
   toDots,
   toInches,
@@ -40,6 +45,7 @@ const STORAGE_CONFIG_KEY = 'zpl_studio_config_v1';
 const STORAGE_DRAFTS_KEY = 'zpl_studio_drafts_v1';
 const STORAGE_THEME_KEY = 'zpl_studio_theme_v1';
 const STORAGE_VARS_KEY = 'zpl_studio_vars_v1';
+const STORAGE_VELOCITY_JSON_KEY = 'zpl_studio_velocity_json_v1';
 
 const DEFAULT_TEMPLATE =
   ZPL_TEMPLATES.find((t) => t.id === 'shipping-br') ?? ZPL_TEMPLATES[0];
@@ -110,6 +116,16 @@ function loadInitialVariableValues(): Record<string, string> {
   return {};
 }
 
+function loadInitialVelocityJson(): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_VELOCITY_JSON_KEY);
+    if (saved !== null) return saved;
+  } catch {
+    // Ignore storage access errors
+  }
+  return '';
+}
+
 export default function App() {
   const [zpl, setZpl] = useState<string>(loadInitialZpl);
   const [config, setConfig] = useState<LabelConfig>(loadInitialConfig);
@@ -135,6 +151,10 @@ export default function App() {
   const [excelRows, setExcelRows] = useState<Record<string, string>[]>([]);
   const [excelRowIndex, setExcelRowIndex] = useState<number>(0);
   const [excelBatchMode, setExcelBatchMode] = useState<boolean>(false);
+
+  // Apache Velocity / Manhattan Active JSON state
+  const [velocityJson, setVelocityJson] = useState<string>(loadInitialVelocityJson);
+  const [velocityEnabled, setVelocityEnabled] = useState<boolean>(true);
 
   // Visual Inspector & Safe Margin state
   const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(false);
@@ -206,30 +226,72 @@ export default function App() {
     }
   }, [variableValues]);
 
-  // Extract WMS variables & JDA directives from raw ZPL and build ZPL-safe rendered output
-  const detectedVariables = useMemo(() => extractWmsVariables(zpl), [zpl]);
-  const detectedDirectives = useMemo(() => extractWmsDirectives(zpl), [zpl]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_VELOCITY_JSON_KEY, velocityJson);
+    } catch {
+      // Ignore
+    }
+  }, [velocityJson]);
+
+  // Detect and evaluate Apache Velocity templates (Manhattan Active WMS)
+  const isVelocity = useMemo(() => isVelocityTemplate(zpl), [zpl]);
+  const velocityResult = useMemo(() => {
+    if (!isVelocity || !velocityEnabled) return null;
+    return renderVelocityTemplate(zpl, velocityJson);
+  }, [isVelocity, velocityEnabled, zpl, velocityJson]);
+
+  const resolvedSourceZpl = velocityResult ? velocityResult.output : zpl;
+
+  // Extract WMS variables & JDA directives from resolved ZPL and build ZPL-safe rendered output
+  const detectedVariables = useMemo(() => extractWmsVariables(resolvedSourceZpl), [resolvedSourceZpl]);
+  const detectedDirectives = useMemo(
+    () => extractWmsDirectives(resolvedSourceZpl),
+    [resolvedSourceZpl]
+  );
 
   // Single-row effective ZPL preserves 1:1 line numbering with raw ZPL for Inspector & Validator
   const singleEffectiveZpl = useMemo(
-    () => prepareZplForRendering(zpl, variableValues, variablesEnabled),
-    [zpl, variableValues, variablesEnabled]
+    () => prepareZplForRendering(resolvedSourceZpl, variableValues, variablesEnabled),
+    [resolvedSourceZpl, variableValues, variablesEnabled]
   );
 
   // Batch effective ZPL renders one label per pasted Excel row when batch mode is enabled
   const effectiveZpl = useMemo(() => {
-    if (excelBatchMode && excelRows.length > 1) {
-      return prepareBatchZplForRendering(zpl, variableValues, excelRows, variablesEnabled);
+    if (!isVelocity && excelBatchMode && excelRows.length > 1) {
+      return prepareBatchZplForRendering(
+        resolvedSourceZpl,
+        variableValues,
+        excelRows,
+        variablesEnabled
+      );
     }
     return singleEffectiveZpl;
-  }, [zpl, variableValues, variablesEnabled, excelBatchMode, excelRows, singleEffectiveZpl]);
+  }, [
+    isVelocity,
+    resolvedSourceZpl,
+    variableValues,
+    variablesEnabled,
+    excelBatchMode,
+    excelRows,
+    singleEffectiveZpl,
+  ]);
+
+  const velocityLineMap =
+    velocityResult && velocityResult.lineMap.length > 0 ? velocityResult.lineMap : undefined;
 
   // Parse effective ZPL locally for fallback rendering & total label count
-  const parsedLabels = useMemo(() => parseZplStream(effectiveZpl), [effectiveZpl]);
+  const parsedLabels = useMemo(
+    () => parseZplStream(effectiveZpl, velocityLineMap),
+    [effectiveZpl, velocityLineMap]
+  );
   // Parse single-row effective ZPL for exact 1:1 line mapping in Inspector & Validator
   const singleParsedLabels = useMemo(
-    () => (excelBatchMode && excelRows.length > 1 ? parseZplStream(singleEffectiveZpl) : parsedLabels),
-    [excelBatchMode, excelRows.length, singleEffectiveZpl, parsedLabels]
+    () =>
+      !isVelocity && excelBatchMode && excelRows.length > 1
+        ? parseZplStream(singleEffectiveZpl)
+        : parsedLabels,
+    [isVelocity, excelBatchMode, excelRows.length, singleEffectiveZpl, parsedLabels]
   );
 
   const widthMm = useMemo(() => toMm(config.width, config.unit), [config.width, config.unit]);
@@ -508,6 +570,13 @@ export default function App() {
       rotation: 0,
     }));
 
+    // Auto-generate sample Manhattan Active JSON when loading a Velocity template
+    if (isVelocityTemplate(tpl.zpl)) {
+      setVelocityEnabled(true);
+      setVelocityJson(buildSampleVelocityJson(tpl.zpl, 'normal'));
+      return;
+    }
+
     // Auto-fill realistic defaults for any newly encountered variables in the template
     const vars = extractWmsVariables(tpl.zpl);
     if (vars.length > 0) {
@@ -528,6 +597,28 @@ export default function App() {
     const varsTpl = ZPL_TEMPLATES.find((t) => t.id === 'wms-volume-vars');
     if (varsTpl) {
       handleSelectTemplate(varsTpl);
+    }
+  };
+
+  const handleLoadVelocityTemplate = () => {
+    const velTpl = ZPL_TEMPLATES.find((t) => t.id === 'wms-manhattan-velocity');
+    if (velTpl) {
+      handleSelectTemplate(velTpl);
+    }
+  };
+
+  const handleGenerateVelocityJson = (mode: 'normal' | 'stress') => {
+    setVelocityEnabled(true);
+    setVelocityJson(buildSampleVelocityJson(zpl, mode));
+  };
+
+  const handleFormatVelocityJson = () => {
+    if (!velocityJson.trim()) return;
+    try {
+      const parsed = JSON.parse(velocityJson);
+      setVelocityJson(JSON.stringify(parsed, null, 2));
+    } catch {
+      // Leave invalid JSON untouched so user can fix the highlighted syntax error
     }
   };
 
@@ -1171,7 +1262,11 @@ export default function App() {
           <ZplEditor
             value={zpl}
             onChange={setZpl}
-            onFormat={() => setZpl((prev) => formatZpl(prev))}
+            onFormat={() => {
+              if (!isVelocity) {
+                setZpl((prev) => formatZpl(prev));
+              }
+            }}
             warnings={validationWarnings}
             fieldCount={fieldCount}
             labelCount={totalLabels}
@@ -1191,6 +1286,18 @@ export default function App() {
             onChangeExcelRowIndex={handleChangeExcelRowIndex}
             onToggleExcelBatchMode={handleToggleExcelBatchMode}
             onClearExcelRows={handleClearExcelRows}
+            isVelocity={isVelocity}
+            velocityJson={velocityJson}
+            velocityEnabled={velocityEnabled}
+            velocityJsonError={velocityResult?.jsonError ?? null}
+            velocityError={velocityResult?.velocityError ?? null}
+            velocityCompiledZpl={velocityResult ? velocityResult.output : null}
+            velocityBatchCount={velocityResult?.batchCount ?? 1}
+            onChangeVelocityJson={setVelocityJson}
+            onToggleVelocityEnabled={setVelocityEnabled}
+            onGenerateVelocityJson={handleGenerateVelocityJson}
+            onFormatVelocityJson={handleFormatVelocityJson}
+            onLoadVelocityTemplate={handleLoadVelocityTemplate}
             activeLine={editorCursorLine}
             jumpToLineRequest={jumpToLineRequest}
             onCursorLineChange={setEditorCursorLine}

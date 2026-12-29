@@ -137,6 +137,76 @@ export const ZPL_TEMPLATES: ZplTemplate[] = [
 ^XZ`,
   },
   {
+    id: 'wms-manhattan-velocity',
+    name: 'WMS · Manhattan Active (Velocity + JSON)',
+    category: 'WMS',
+    description: 'Etiqueta LPN em Apache Velocity (#if, #set, DocumentTranslator, ^DF/^XF) preenchida pelo JSON na aba JSON.',
+    width: 100,
+    height: 150,
+    unit: 'mm',
+    dpmm: 8,
+    zpl: `#if ( $!{payload.ItemDescription.length()} > 30 )
+    #set ( $item_desc = $!{payload.ItemDescription.substring(0, 30)})
+    #set ( $item_desc_2 = $!{payload.ItemDescription.substring(30)})
+#else
+    #set ( $item_desc = $!{payload.ItemDescription.substring(0, $!{payload.ItemDescription.length()})})
+    #set ( $item_desc_2 = '')
+#end
+#if ( $!{payload.ItemId} == 'multi_sku' )
+    #set ( $item_id = \${DocumentTranslator.getI18NValue('lpn_label.multi_sku')} )
+#else
+    #set ( $item_id = $!{payload.ItemId} )
+#end
+#if ( $!{payload.BatchNumber} == 'mixed' )
+    #set ( $batch_number = \${DocumentTranslator.getI18NValue('lpn_label.mixed')} )
+#else
+    #set ( $batch_number = $!{payload.BatchNumber} )
+#end
+#if ( $!{payload.PurchaseOrderId} == 'multi_sku' )
+    #set ( $purchase_order_id = \${DocumentTranslator.getI18NValue('lpn_label.multi_sku')} )
+#else
+    #set ( $purchase_order_id = $!{payload.PurchaseOrderId} )
+#end
+#if ( $!{payload.ManufacturingFacilityId} == 'mixed' )
+    #set ( $manufacturing_facility_id = \${DocumentTranslator.getI18NValue('lpn_label.mixed')} )
+#else
+    #set ( $manufacturing_facility_id = $!{payload.ManufacturingFacilityId} )
+#end
+#if ($Engine == "Velocity")
+
+^XA^SZ2^MCY~TA0~JSN^LT0^MFN,N^JZY^PW806^PR6,6,6^PMN^JMA^LH0,0^LRN^XZ
+^XA^DFR:SSF0.ZPL
+#if ( $!{payload.LpnId.length()} < 11 )
+    ^BY5,0.0
+#else
+    ^BY3,0.0
+#end
+^FT0030,0262^BCN,0220,N,N,N,N
+^FD>:$!{payload.LpnId}^FS
+^FT0010,0350^GB0792,0000,0004^FS
+^FT0010,0525^GB0792,0000,0004^FS
+^FT0020,0030^A0N,28,38^FD\${DocumentTranslator.getI18NValue('lpn_label.lpn_id')}^FS
+^FT0070,0327^A0N,48,65^FD$!{payload.LpnId}^FS
+^FT0030,0492^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.purchase_order_id')}  $purchase_order_id^FS
+^FT0032,0405^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.asn_id')} $!{payload.AsnId}^FS
+^FT0450,0405^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.manufacturing_date')} $!{payload.ManufacturingDate}^FS
+^FT0046,0588^A0N,28,38^FD\${DocumentTranslator.getI18NValue('lpn_label.item_id')} $item_id^FS
+^FT0046,0744^A0N,28,38^FD\${DocumentTranslator.getI18NValue('lpn_label.quantity')} $!{payload.LpnQuantity}^FS
+^FT0070,0910^A0N,50,50^FDDESTINO: $!{payload.DocGenAdditionalData.Lpn.DestinationLocationId}^FS
+^FT0450,0492^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.expiry_date')} $!{payload.ExpiryDate}^FS
+^FT0030,0451^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.vendor_id')} $!{payload.VendorId}^FS
+^FT0046,0637^A0N,28,38^FD\${DocumentTranslator.getI18NValue('lpn_label.item_description')} $item_desc^FS
+^FT0247,0679^A0N,28,38^FD$item_desc_2^FS
+^FT0450,0451^A0N,20,26^FD\${DocumentTranslator.getI18NValue('lpn_label.manufacturing_facility_id')} $manufacturing_facility_id^FS
+^FT0483,1206^ABN,11,7^FD$!{Version}/$!{DeviceType}/LPN_LABEL^FS
+$!{payload.EpcZeb}
+^XZ
+^XA^XFR:SSF0.ZPL^PQ1,0,1,Y^XZ
+^XA^IDR:SSF0.ZPL^XZ
+
+#end`,
+  },
+  {
     id: 'wms-pallet-sscc',
     name: 'WMS · Palete / SSCC (GS1-128)',
     category: 'WMS',

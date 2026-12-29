@@ -96,7 +96,7 @@ function offsetToLine(lineStarts: number[], offset: number): number {
   return Math.max(1, hi + 1);
 }
 
-function tokenizeZpl(source: string): RawCommand[] {
+function tokenizeZpl(source: string, lineMap?: number[]): RawCommand[] {
   const commands: RawCommand[] = [];
   const lineStarts = buildLineStarts(source);
   let i = 0;
@@ -110,7 +110,9 @@ function tokenizeZpl(source: string): RawCommand[] {
     }
 
     const startOffset = i;
-    const line = offsetToLine(lineStarts, startOffset);
+    const rawLine = offsetToLine(lineStarts, startOffset);
+    const line =
+      lineMap && rawLine >= 1 && rawLine <= lineMap.length ? lineMap[rawLine - 1] : rawLine;
     const prefix = ch as '^' | '~';
     i++;
     if (i >= len) break;
@@ -280,7 +282,7 @@ function finalizeFieldMetadata(
     field.kind = 'box';
     field.bbox = {
       x: absX,
-      y: absY,
+      y: field.isTypeset ? absY - field.graphicBox.height : absY,
       width: field.graphicBox.width,
       height: field.graphicBox.height,
     };
@@ -291,7 +293,7 @@ function finalizeFieldMetadata(
     field.kind = 'graphic';
     field.bbox = {
       x: absX,
-      y: absY,
+      y: field.isTypeset ? absY - field.graphicCircle.diameter : absY,
       width: field.graphicCircle.diameter,
       height: field.graphicCircle.diameter,
     };
@@ -302,7 +304,7 @@ function finalizeFieldMetadata(
     field.kind = 'graphic';
     field.bbox = {
       x: absX,
-      y: absY,
+      y: field.isTypeset ? absY - field.graphicEllipse.height : absY,
       width: field.graphicEllipse.width,
       height: field.graphicEllipse.height,
     };
@@ -313,7 +315,7 @@ function finalizeFieldMetadata(
     field.kind = 'graphic';
     field.bbox = {
       x: absX,
-      y: absY,
+      y: field.isTypeset ? absY - field.graphicDiagonal.height : absY,
       width: field.graphicDiagonal.width,
       height: field.graphicDiagonal.height,
     };
@@ -324,7 +326,7 @@ function finalizeFieldMetadata(
     field.kind = 'graphic';
     const w = field.graphicField.bytesPerRow * 8;
     const h = Math.max(1, Math.ceil(field.graphicField.totalBytes / Math.max(1, field.graphicField.bytesPerRow)));
-    field.bbox = { x: absX, y: absY, width: w, height: h };
+    field.bbox = { x: absX, y: field.isTypeset ? absY - h : absY, width: w, height: h };
     return field;
   }
 
@@ -960,13 +962,18 @@ function parseSingleLabel(commands: RawCommand[], hadOpenXa: boolean, hadCloseXz
   };
 }
 
-export function parseZplStream(zpl: string): ParsedLabel[] {
+function normalizeFormatKey(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().split(',')[0].trim();
+  return cleaned.endsWith('.ZPL') ? cleaned : `${cleaned}.ZPL`;
+}
+
+export function parseZplStream(zpl: string, lineMap?: number[]): ParsedLabel[] {
   const trimmed = zpl.trim();
   if (!trimmed) {
     return [];
   }
 
-  const allCommands = tokenizeZpl(zpl);
+  const allCommands = tokenizeZpl(zpl, lineMap);
   if (allCommands.length === 0) {
     return [];
   }
@@ -977,14 +984,14 @@ export function parseZplStream(zpl: string): ParsedLabel[] {
     return [parseSingleLabel(allCommands, false, hasXz)];
   }
 
-  const labels: ParsedLabel[] = [];
+  const rawBlocks: { commands: RawCommand[]; hasXz: boolean }[] = [];
   let bucket: RawCommand[] = [];
   let inLabel = false;
 
   for (const cmd of allCommands) {
     if (cmd.prefix === '^' && cmd.code === 'XA') {
       if (inLabel && bucket.length > 0) {
-        labels.push(parseSingleLabel(bucket, true, false));
+        rawBlocks.push({ commands: bucket, hasXz: false });
       }
       bucket = [];
       inLabel = true;
@@ -993,7 +1000,7 @@ export function parseZplStream(zpl: string): ParsedLabel[] {
 
     if (cmd.prefix === '^' && cmd.code === 'XZ') {
       if (inLabel) {
-        labels.push(parseSingleLabel(bucket, true, true));
+        rawBlocks.push({ commands: bucket, hasXz: true });
         bucket = [];
         inLabel = false;
       }
@@ -1006,10 +1013,79 @@ export function parseZplStream(zpl: string): ParsedLabel[] {
   }
 
   if (inLabel && bucket.length > 0) {
-    labels.push(parseSingleLabel(bucket, true, false));
+    rawBlocks.push({ commands: bucket, hasXz: false });
   }
 
-  return labels;
+  // Resolve Zebra stored formats (^DF / ^XF / ^ID) and propagate setup-only defaults
+  const storedFormats = new Map<string, ParsedLabel>();
+  const printableLabels: ParsedLabel[] = [];
+  let fallbackSetupLabel: ParsedLabel | null = null;
+  let inheritedWidth: number | undefined;
+  let inheritedLength: number | undefined;
+
+  for (const block of rawBlocks) {
+    const dfCmd = block.commands.find((c) => c.prefix === '^' && c.code === 'DF');
+    const xfCmd = block.commands.find((c) => c.prefix === '^' && c.code === 'XF');
+    const idCmd = block.commands.find((c) => c.prefix === '^' && c.code === 'ID');
+
+    const parsed = parseSingleLabel(block.commands, true, block.hasXz);
+    if (parsed.printWidth !== undefined) inheritedWidth = parsed.printWidth;
+    if (parsed.labelLength !== undefined) inheritedLength = parsed.labelLength;
+
+    if (dfCmd) {
+      const key = normalizeFormatKey(dfCmd.params);
+      storedFormats.set(key, {
+        ...parsed,
+        printWidth: parsed.printWidth ?? inheritedWidth,
+        labelLength: parsed.labelLength ?? inheritedLength,
+      });
+      continue;
+    }
+
+    if (idCmd && parsed.fields.length === 0 && !xfCmd) {
+      const key = normalizeFormatKey(idCmd.params);
+      storedFormats.delete(key);
+      continue;
+    }
+
+    if (xfCmd) {
+      const key = normalizeFormatKey(xfCmd.params);
+      const recalled = storedFormats.get(key);
+      if (recalled) {
+        printableLabels.push({
+          ...recalled,
+          printQuantity: parsed.printQuantity || recalled.printQuantity,
+          printWidth: parsed.printWidth ?? recalled.printWidth ?? inheritedWidth,
+          labelLength: parsed.labelLength ?? recalled.labelLength ?? inheritedLength,
+          fields: [...recalled.fields, ...parsed.fields],
+          warnings: [...recalled.warnings, ...parsed.warnings],
+        });
+        continue;
+      }
+    }
+
+    if (parsed.fields.length === 0) {
+      fallbackSetupLabel = parsed;
+      continue;
+    }
+
+    printableLabels.push({
+      ...parsed,
+      printWidth: parsed.printWidth ?? inheritedWidth,
+      labelLength: parsed.labelLength ?? inheritedLength,
+    });
+  }
+
+  if (printableLabels.length > 0) {
+    return printableLabels;
+  }
+
+  // If user defined a ^DF without ^XF yet, still show its fields for inspection
+  if (storedFormats.size > 0) {
+    return Array.from(storedFormats.values());
+  }
+
+  return fallbackSetupLabel ? [fallbackSetupLabel] : [];
 }
 
 export function formatZpl(raw: string): string {

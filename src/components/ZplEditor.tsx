@@ -8,6 +8,9 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Eye,
+  EyeOff,
+  FileJson,
   FileUp,
   Info,
   Layers,
@@ -54,6 +57,19 @@ interface ZplEditorProps {
   onChangeExcelRowIndex: (index: number) => void;
   onToggleExcelBatchMode: (enabled: boolean) => void;
   onClearExcelRows: () => void;
+  // Apache Velocity / Manhattan Active JSON props
+  isVelocity: boolean;
+  velocityJson: string;
+  velocityEnabled: boolean;
+  velocityJsonError: string | null;
+  velocityError: string | null;
+  velocityCompiledZpl: string | null;
+  velocityBatchCount: number;
+  onChangeVelocityJson: (next: string) => void;
+  onToggleVelocityEnabled: (enabled: boolean) => void;
+  onGenerateVelocityJson: (mode: 'normal' | 'stress') => void;
+  onFormatVelocityJson: () => void;
+  onLoadVelocityTemplate: () => void;
   // Bidirectional Inspector & Diagnostics jump props
   activeLine: number | null;
   jumpToLineRequest: LineJumpRequest | null;
@@ -103,6 +119,18 @@ export function ZplEditor({
   onChangeExcelRowIndex,
   onToggleExcelBatchMode,
   onClearExcelRows,
+  isVelocity,
+  velocityJson,
+  velocityEnabled,
+  velocityJsonError,
+  velocityError,
+  velocityCompiledZpl,
+  velocityBatchCount,
+  onChangeVelocityJson,
+  onToggleVelocityEnabled,
+  onGenerateVelocityJson,
+  onFormatVelocityJson,
+  onLoadVelocityTemplate,
   activeLine,
   jumpToLineRequest,
   onCursorLineChange,
@@ -111,9 +139,11 @@ export function ZplEditor({
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedCompiledZpl, setCopiedCompiledZpl] = useState(false);
+  const [showCompiledZpl, setShowCompiledZpl] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [showWarnings, setShowWarnings] = useState(false);
-  const [editorTab, setEditorTab] = useState<'code' | 'variables'>('code');
+  const [editorTab, setEditorTab] = useState<'code' | 'variables' | 'json'>('code');
   const [showExcelPaste, setShowExcelPaste] = useState(false);
   const [excelRawText, setExcelRawText] = useState('');
   const [copiedExcelHeader, setCopiedExcelHeader] = useState(false);
@@ -264,12 +294,28 @@ export function ZplEditor({
     }
   };
 
+  const handleCopyCompiledZpl = async () => {
+    if (!velocityCompiledZpl) return;
+    try {
+      await navigator.clipboard.writeText(velocityCompiledZpl);
+      setCopiedCompiledZpl(true);
+      setTimeout(() => setCopiedCompiledZpl(false), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
   const readZplFile = (file: File) => {
     if (file.size > 1024 * 1024) return;
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        onChange(reader.result);
+        if (file.name.toLowerCase().endsWith('.json')) {
+          onChangeVelocityJson(reader.result);
+          setEditorTab('json');
+        } else {
+          onChange(reader.result);
+        }
       }
     };
     reader.readAsText(file);
@@ -321,7 +367,7 @@ export function ZplEditor({
       {/* Editor Header Toolbar */}
       <div className="flex items-center justify-between gap-2 px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#12171E]">
         <div className="flex items-center gap-2.5 min-w-0">
-          {/* Segmented Switcher: Código ZPL | Variáveis WMS */}
+          {/* Segmented Switcher: Código | Variáveis | JSON */}
           <div
             role="tablist"
             aria-label="Modo do painel do editor"
@@ -339,7 +385,7 @@ export function ZplEditor({
               }`}
             >
               <Code2 className="w-3.5 h-3.5" />
-              <span>Código ZPL</span>
+              <span>ZPL</span>
             </button>
             <button
               type="button"
@@ -355,6 +401,25 @@ export function ZplEditor({
               <Braces className="w-3.5 h-3.5" />
               <span>
                 Variáveis{variables.length > 0 ? ` (${variables.length})` : ''}
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={editorTab === 'json'}
+              onClick={() => setEditorTab('json')}
+              title="Payload JSON para templates Apache Velocity (Manhattan Active)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                editorTab === 'json'
+                  ? 'bg-white dark:bg-[#161B22] text-slate-900 dark:text-white shadow-xs'
+                  : isVelocity
+                    ? 'text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <FileJson className="w-3.5 h-3.5" />
+              <span>
+                JSON{velocityBatchCount > 1 && isVelocity ? ` (${velocityBatchCount})` : ''}
               </span>
             </button>
           </div>
@@ -382,14 +447,14 @@ export function ZplEditor({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".zpl,.txt,.prn,.lbl"
+            accept=".zpl,.vm,.txt,.prn,.lbl,.json"
             onChange={handleFileSelect}
             className="hidden"
           />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            title="Abrir arquivo .zpl, .txt ou .prn"
+            title="Abrir arquivo .zpl, .vm, .json, .txt ou .prn"
             className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <FileUp className="w-3.5 h-3.5" />
@@ -399,8 +464,13 @@ export function ZplEditor({
           <button
             type="button"
             onClick={onFormat}
-            title="Formatar e organizar comandos ZPL em linhas"
-            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            disabled={isVelocity}
+            title={
+              isVelocity
+                ? 'Formatação ZPL desativada para preservar diretivas Apache Velocity (#if/#set)'
+                : 'Formatar e organizar comandos ZPL em linhas'
+            }
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-40 disabled:pointer-events-none rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
           >
             <Wand2 className="w-3.5 h-3.5" />
             <span className="hidden 2xl:inline">Formatar</span>
@@ -480,7 +550,7 @@ export function ZplEditor({
             </div>
           )}
         </div>
-      ) : (
+      ) : editorTab === 'variables' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-[#161B22]">
           {variables.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center p-8 max-w-sm mx-auto">
@@ -786,10 +856,206 @@ export function ZplEditor({
             </>
           )}
         </div>
+      ) : (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-[#161B22]">
+          {/* Velocity JSON Controls Bar */}
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/50 dark:bg-[#12171E]">
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={velocityEnabled}
+                  onChange={(e) => onToggleVelocityEnabled(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                />
+                Avaliar Apache Velocity com este JSON
+              </label>
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                {!isVelocity
+                  ? 'Sem diretivas Velocity'
+                  : velocityBatchCount > 1
+                    ? `Lote: ${velocityBatchCount} etq.`
+                    : velocityEnabled
+                      ? 'Motor Velocity ativo'
+                      : 'Pausado'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onGenerateVelocityJson('normal')}
+                title="Lê os campos payload.* do template atual e gera um JSON de exemplo pronto"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                Gerar do template
+              </button>
+              <button
+                type="button"
+                onClick={() => onGenerateVelocityJson('stress')}
+                title="Gera JSON com descrição >30 caracteres, multi_sku e mixed para testar todos os #if"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-950/50 rounded-md transition-colors whitespace-nowrap"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Pior caso
+              </button>
+              <button
+                type="button"
+                onClick={onFormatVelocityJson}
+                disabled={!velocityJson.trim()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                Formatar JSON
+              </button>
+              {isVelocity && velocityCompiledZpl && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setShowCompiledZpl((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border rounded-md transition-colors whitespace-nowrap ${
+                      showCompiledZpl
+                        ? 'bg-blue-700 text-white border-blue-700'
+                        : 'text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {showCompiledZpl ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                    Ver ZPL gerado
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyCompiledZpl}
+                    title="Copiar o ZPL final já avaliado pelo Velocity"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {copiedCompiledZpl ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedCompiledZpl ? 'ZPL copiado' : 'Copiar ZPL'}
+                  </button>
+                </>
+              )}
+            </div>
+
+            {!isVelocity && (
+              <div className="flex items-center justify-between gap-2 pt-1 text-xs text-slate-600 dark:text-slate-400">
+                <span>
+                  Cole um template Apache Velocity (Manhattan Active) na aba ZPL ou teste o modelo pronto.
+                </span>
+                <button
+                  type="button"
+                  onClick={onLoadVelocityTemplate}
+                  className="font-medium text-blue-700 dark:text-blue-400 hover:underline underline-offset-2 whitespace-nowrap shrink-0"
+                >
+                  Carregar modelo Manhattan
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Inline JSON or Velocity Syntax Error */}
+          {(velocityJsonError || velocityError) && (
+            <div className="px-4 py-2 border-b border-red-200 dark:border-red-900/60 bg-red-50/80 dark:bg-red-950/30 flex items-start gap-2 text-xs text-red-800 dark:text-red-300">
+              <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span className="font-mono break-words">
+                {velocityJsonError ?? velocityError}
+              </span>
+            </div>
+          )}
+
+          {/* Optional Compiled ZPL Read-Only Drawer */}
+          {showCompiledZpl && isVelocity && velocityCompiledZpl && (
+            <div className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0D1117]">
+              <div className="flex items-center justify-between px-4 py-1.5 border-b border-slate-200/80 dark:border-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                <span>ZPL gerado pelo Apache Velocity (enviado para a prévia / Labelary)</span>
+                <button
+                  type="button"
+                  onClick={() => setShowCompiledZpl(false)}
+                  className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                >
+                  Fechar
+                </button>
+              </div>
+              <pre className="studio-scroll max-h-44 overflow-auto px-4 py-2.5 font-mono text-[11px] leading-[1.55] text-slate-700 dark:text-slate-300 whitespace-pre">
+                {velocityCompiledZpl}
+              </pre>
+            </div>
+          )}
+
+          {/* JSON Payload Editor */}
+          <textarea
+            value={velocityJson}
+            onChange={(e) => onChangeVelocityJson(e.target.value)}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            placeholder={`Cole aqui o JSON do Manhattan Active, por exemplo:\n{\n  "Engine": "Velocity",\n  "Version": "24.2",\n  "DeviceType": "ZEBRA",\n  "payload": {\n    "LpnId": "LPN0000849201",\n    "ItemId": "SKU-40291",\n    "ItemDescription": "CAIXA SENSOR OPTICO INDUSTRIAL XR-420 24V",\n    "LpnQuantity": 48\n  }\n}`}
+            className="studio-scroll flex-1 w-full h-full resize-none p-4 font-mono text-[12.5px] leading-[1.6] text-slate-800 dark:text-slate-100 bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto"
+          />
+
+          {/* Compact Manhattan Active Hint Footer */}
+          <div className="px-4 py-2 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#12171E] text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+            Aceita envelope <code className="font-mono text-slate-700 dark:text-slate-300">{'{"payload":{...}}'}</code>, payload direto ou array <code className="font-mono text-slate-700 dark:text-slate-300">[{'{...}'}]</code> para lote.{' '}
+            <code className="font-mono text-slate-700 dark:text-slate-300">DocumentTranslator.getI18NValue</code> é resolvido automaticamente (opcional: adicione <code className="font-mono text-slate-700 dark:text-slate-300">"i18n"</code> no JSON).
+          </div>
+        </div>
+      )}
+
+      {/* Active Apache Velocity Notice Strip when in Code view */}
+      {editorTab === 'code' && isVelocity && (
+        <div
+          className={`flex items-center justify-between gap-2 px-4 py-1.5 border-t border-slate-200 dark:border-slate-800 text-xs ${
+            velocityJsonError || velocityError
+              ? 'bg-red-50/80 dark:bg-red-950/30 text-red-800 dark:text-red-300'
+              : 'bg-blue-50/70 dark:bg-blue-950/25 text-blue-800 dark:text-blue-300'
+          }`}
+        >
+          <span className="truncate">
+            {velocityJsonError
+              ? velocityJsonError
+              : velocityError
+                ? `Erro Velocity: ${velocityError}`
+                : velocityEnabled
+                  ? velocityJson.trim()
+                    ? `Apache Velocity ativo com JSON${
+                        velocityBatchCount > 1 ? ` · lote de ${velocityBatchCount} etiquetas` : ''
+                      }`
+                    : 'Template Apache Velocity (Manhattan Active) detectado · informe um JSON para preencher os campos'
+                  : 'Template Apache Velocity detectado (avaliação pausada)'}
+          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            {!velocityJson.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  onGenerateVelocityJson('normal');
+                  setEditorTab('json');
+                }}
+                className="font-medium underline underline-offset-2 whitespace-nowrap hover:text-blue-950 dark:hover:text-blue-200"
+              >
+                Gerar JSON
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setEditorTab('json')}
+              className="font-medium underline underline-offset-2 whitespace-nowrap hover:text-blue-950 dark:hover:text-blue-200"
+            >
+              {velocityJson.trim() ? 'Editar JSON' : 'Abrir JSON'}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Active Simulation / Detected Variables Notice Strip when in Code view */}
-      {editorTab === 'code' && variables.length > 0 && (
+      {editorTab === 'code' && !isVelocity && variables.length > 0 && (
         <div className="flex items-center justify-between gap-2 px-4 py-1.5 border-t border-slate-200 dark:border-slate-800 bg-blue-50/70 dark:bg-blue-950/25 text-xs text-blue-800 dark:text-blue-300">
           <span className="truncate">
             {variablesEnabled && filledVariableCount > 0
