@@ -12,6 +12,7 @@ import {
   Grid,
   Loader2,
   Maximize2,
+  Move,
   Printer,
   RefreshCw,
   Rows3,
@@ -32,6 +33,223 @@ import {
   type ZplField,
 } from '../zpl/types';
 import { drawDataUrlToCanvas } from '../zpl/zebrashEngine';
+import type { FieldTransformPatch, TransformResult } from '../zpl/transform';
+
+type TransformHandle = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
+
+interface DragState {
+  mode: TransformHandle;
+  field: ZplField;
+  startClientX: number;
+  startClientY: number;
+  curScreenDx: number;
+  curScreenDy: number;
+  labelDx: number;
+  labelDy: number;
+  shiftKey: boolean;
+}
+
+function screenToLabelDelta(
+  screenDx: number,
+  screenDy: number,
+  totalRot: number
+): { dx: number; dy: number } {
+  if (totalRot === 90) return { dx: screenDy, dy: -screenDx };
+  if (totalRot === 180) return { dx: -screenDx, dy: -screenDy };
+  if (totalRot === 270) return { dx: -screenDy, dy: screenDx };
+  return { dx: screenDx, dy: screenDy };
+}
+
+function computeResizedGeometry(
+  mode: TransformHandle,
+  field: ZplField,
+  labelDx: number,
+  labelDy: number
+): {
+  nextBox: FieldBoundingBox;
+  dLeft: number;
+  dTop: number;
+  dRight: number;
+  dBottom: number;
+} {
+  const b = field.bbox;
+  if (mode === 'move') {
+    return {
+      nextBox: { x: Math.max(0, b.x + labelDx), y: Math.max(0, b.y + labelDy), width: b.width, height: b.height },
+      dLeft: labelDx,
+      dTop: labelDy,
+      dRight: labelDx,
+      dBottom: labelDy,
+    };
+  }
+  const hasL = mode.includes('w');
+  const hasR = mode.includes('e');
+  const hasT = mode.includes('n');
+  const hasB = mode.includes('s');
+
+  const minSize = field.kind === 'box' ? 2 : 12;
+  let dLeft = hasL ? labelDx : 0;
+  let dRight = hasR ? labelDx : 0;
+  let dTop = hasT ? labelDy : 0;
+  let dBottom = hasB ? labelDy : 0;
+
+  if (b.width + dRight - dLeft < minSize) {
+    if (hasL) dLeft = b.width - minSize;
+    else dRight = minSize - b.width;
+  }
+  if (b.height + dBottom - dTop < minSize) {
+    if (hasT) dTop = b.height - minSize;
+    else dBottom = minSize - b.height;
+  }
+
+  return {
+    nextBox: {
+      x: Math.max(0, b.x + dLeft),
+      y: Math.max(0, b.y + dTop),
+      width: Math.max(minSize, b.width + dRight - dLeft),
+      height: Math.max(minSize, b.height + dBottom - dTop),
+    },
+    dLeft,
+    dTop,
+    dRight,
+    dBottom,
+  };
+}
+
+function buildTransformPatch(
+  drag: DragState
+): FieldTransformPatch | null {
+  const { mode, field, labelDx, labelDy } = drag;
+  if (Math.abs(labelDx) < 1 && Math.abs(labelDy) < 1) return null;
+
+  const base: FieldTransformPatch = {
+    sourceLine: field.sourceLine,
+    endLine: field.endLine,
+    oldX: field.x,
+    oldY: field.y,
+    isTypeset: field.isTypeset,
+    kind: field.kind,
+    orientation: field.font.orientation,
+  };
+
+  if (mode === 'move') {
+    return {
+      ...base,
+      newX: Math.max(0, Math.round(field.x + labelDx)),
+      newY: Math.max(0, Math.round(field.y + labelDy)),
+    };
+  }
+
+  const { nextBox, dLeft, dTop, dRight, dBottom } = computeResizedGeometry(
+    mode,
+    field,
+    labelDx,
+    labelDy
+  );
+  const b = field.bbox;
+  const hasL = mode.includes('w');
+  const hasT = mode.includes('n');
+
+  if (field.kind === 'box') {
+    if (field.graphicCircle) {
+      const nextDiam = Math.max(4, Math.round(Math.max(nextBox.width, nextBox.height)));
+      return {
+        ...base,
+        newX: hasL ? Math.max(0, Math.round(field.x + (b.width - nextDiam))) : undefined,
+        newY: hasT ? Math.max(0, Math.round(field.y + (b.height - nextDiam))) : undefined,
+        newDiameter: nextDiam,
+      };
+    }
+    const gb = field.graphicBox;
+    const wasFilledBox = Boolean(
+      gb && Math.min(gb.width, gb.height) > 4 && gb.thickness >= Math.min(gb.width, gb.height)
+    );
+    return {
+      ...base,
+      newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
+      newY: hasT ? Math.max(0, Math.round(field.y + dTop)) : undefined,
+      newWidth: Math.max(1, Math.round(nextBox.width)),
+      newHeight: Math.max(1, Math.round(nextBox.height)),
+      wasFilledBox,
+    };
+  }
+
+  if (field.kind === 'text') {
+    const isHorizontalEdge = mode === 'e' || mode === 'w';
+    const isVerticalEdge = mode === 'n' || mode === 's';
+    if (isHorizontalEdge && field.fieldBlock) {
+      return {
+        ...base,
+        newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
+        newFieldBlockWidth: Math.max(20, Math.round(field.fieldBlock.width + dRight - dLeft)),
+      };
+    }
+    const scaleX = nextBox.width / Math.max(1, b.width);
+    const scaleY = nextBox.height / Math.max(1, b.height);
+    const isCorner = !isHorizontalEdge && !isVerticalEdge;
+    const uniformScale =
+      Math.abs(scaleX - 1) >= Math.abs(scaleY - 1) ? scaleX : scaleY;
+
+    const nextFontH = isHorizontalEdge
+      ? undefined
+      : Math.max(8, Math.min(400, Math.round(field.font.height * (isCorner ? uniformScale : scaleY))));
+    const nextFontW = isVerticalEdge
+      ? undefined
+      : Math.max(8, Math.min(400, Math.round(field.font.width * (isCorner ? uniformScale : scaleX))));
+
+    return {
+      ...base,
+      newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
+      newY: hasT ? Math.max(0, Math.round(field.y + dTop)) : undefined,
+      newFontHeight: nextFontH,
+      newFontWidth: nextFontW,
+    };
+  }
+
+  if (field.kind === 'barcode' && field.barcode) {
+    const bcType = field.barcode.type;
+    const is2D = bcType === 'qrcode' || bcType === 'datamatrix' || bcType === 'aztec';
+    const scaleX = nextBox.width / Math.max(1, b.width);
+    const scaleY = nextBox.height / Math.max(1, b.height);
+
+    if (is2D) {
+      const ratio = Math.abs(scaleX - 1) >= Math.abs(scaleY - 1) ? scaleX : scaleY;
+      const curMag =
+        bcType === 'datamatrix'
+          ? field.barcode.height || 5
+          : field.barcode.magnification ?? 4;
+      const maxMag = bcType === 'datamatrix' ? 20 : 10;
+      return {
+        ...base,
+        barcodeType: bcType,
+        newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
+        newY: hasT ? Math.max(0, Math.round(field.y + dTop)) : undefined,
+        newMagnification: Math.max(1, Math.min(maxMag, Math.round(curMag * ratio))),
+      };
+    }
+
+    const isHorizontalEdge = mode === 'e' || mode === 'w';
+    const isVerticalEdge = mode === 'n' || mode === 's';
+    const curMw = field.barcode.moduleWidth || 2;
+    const nextMw = isVerticalEdge
+      ? undefined
+      : Math.max(1, Math.min(10, Math.round(curMw * scaleX)));
+    const nextH = isHorizontalEdge
+      ? undefined
+      : Math.max(10, Math.min(800, Math.round(field.barcode.height + dBottom - dTop)));
+
+    return {
+      ...base,
+      barcodeType: bcType,
+      newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
+      newY: hasT ? Math.max(0, Math.round(field.y + dTop)) : undefined,
+      newBarcodeHeight: nextH,
+      newModuleWidth: nextMw,
+    };
+  }
+
+  return null;
+}
 
 interface LabelPreviewProps {
   config: LabelConfig;
@@ -49,7 +267,9 @@ interface LabelPreviewProps {
   printOrientation: 'N' | 'I';
   highlightedLine: number | null;
   inspectorEnabled: boolean;
+  inspectorEditEnabled: boolean;
   onToggleInspector: () => void;
+  onToggleInspectorEdit: () => void;
   onInspectFieldLine: (line: number) => void;
   onNudgeField: (
     line: number,
@@ -58,6 +278,8 @@ interface LabelPreviewProps {
     dx: number,
     dy: number
   ) => { nextX: number; nextY: number } | null;
+  onTransformField: (patch: FieldTransformPatch) => TransformResult | null;
+  onUndoCanvasEdit: () => boolean;
   showSafeMargin: boolean;
   safeMarginMm: number;
   onToggleSafeMargin: () => void;
@@ -271,9 +493,13 @@ export function LabelPreview({
   printOrientation,
   highlightedLine,
   inspectorEnabled,
+  inspectorEditEnabled,
   onToggleInspector,
+  onToggleInspectorEdit,
   onInspectFieldLine,
   onNudgeField,
+  onTransformField,
+  onUndoCanvasEdit,
   showSafeMargin,
   safeMarginMm,
   onToggleSafeMargin,
@@ -296,6 +522,8 @@ export function LabelPreview({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const paperRef = useRef<HTMLDivElement | null>(null);
   const nudgeTimerRef = useRef<number | null>(null);
+  const didDragRef = useRef<boolean>(false);
+  const [dragState, setDragState] = useState<DragState | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit');
   const [manualZoom, setManualZoom] = useState<number>(1);
   const [fitScale, setFitScale] = useState<number>(0.55);
@@ -468,8 +696,15 @@ export function LabelPreview({
   useEffect(() => {
     if (!inspectorEnabled) {
       setSelectedRef(null);
+      setDragState(null);
     }
   }, [inspectorEnabled]);
+
+  useEffect(() => {
+    if (!inspectorEditEnabled) {
+      setDragState(null);
+    }
+  }, [inspectorEditEnabled]);
 
   // Clear nudge toast timer on unmount
   useEffect(() => {
@@ -509,9 +744,81 @@ export function LabelPreview({
     };
   }, [compareSnapshotUrl, currentRenderUrl]);
 
-  // Arrow-key nudging for the currently selected Inspector field
+  const showToast = (msg: string, ms = 1800) => {
+    setNudgeToast(msg);
+    if (nudgeTimerRef.current !== null) {
+      window.clearTimeout(nudgeTimerRef.current);
+    }
+    nudgeTimerRef.current = window.setTimeout(() => {
+      setNudgeToast(null);
+      nudgeTimerRef.current = null;
+    }, ms);
+  };
+
+  // Pointer drag/resize lifecycle on window so fast mouse moves stay locked
   useEffect(() => {
-    if (!inspectorEnabled || !selectedRef || isListMode) return;
+    if (!dragState) return;
+    const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
+
+    const onPointerMove = (e: PointerEvent) => {
+      const rawScreenDx = (e.clientX - dragState.startClientX) / Math.max(0.05, activeScale);
+      const rawScreenDy = (e.clientY - dragState.startClientY) / Math.max(0.05, activeScale);
+      const snappedScreenDx = e.shiftKey
+        ? Math.round(rawScreenDx / 10) * 10
+        : Math.round(rawScreenDx);
+      const snappedScreenDy = e.shiftKey
+        ? Math.round(rawScreenDy / 10) * 10
+        : Math.round(rawScreenDy);
+      const { dx, dy } = screenToLabelDelta(snappedScreenDx, snappedScreenDy, totalRot);
+      setDragState((prev) =>
+        prev
+          ? {
+              ...prev,
+              curScreenDx: snappedScreenDx,
+              curScreenDy: snappedScreenDy,
+              labelDx: dx,
+              labelDy: dy,
+              shiftKey: e.shiftKey,
+            }
+          : null
+      );
+    };
+
+    const onPointerUp = () => {
+      const current = dragState;
+      setDragState(null);
+      if (Math.abs(current.curScreenDx) >= 2 || Math.abs(current.curScreenDy) >= 2) {
+        didDragRef.current = true;
+      }
+      const patch = buildTransformPatch(current);
+      if (!patch) return;
+      const res = onTransformField(patch);
+      if (res) {
+        setSelectedRef({
+          line: current.field.sourceLine,
+          x: res.nextX,
+          y: res.nextY,
+          isTypeset: current.field.isTypeset,
+        });
+        showToast(`L${current.field.sourceLine} · ${res.summary || 'atualizado'}`);
+      } else {
+        showToast(
+          `Propriedade dinâmica na linha ${current.field.sourceLine} (edite manualmente no ZPL)`
+        );
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp, { once: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [dragState, activeScale, config.rotation, printOrientation, onTransformField]);
+
+  // Arrow-key nudging + Ctrl+Z undo for the currently selected Inspector field (when edit mode is active)
+  useEffect(() => {
+    if (!inspectorEnabled || !inspectorEditEnabled || !selectedRef || isListMode) return;
     const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -523,6 +830,14 @@ export function LabelPreview({
           target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        if (onUndoCanvasEdit()) {
+          showToast('Última alteração desfeita');
+        }
         return;
       }
 
@@ -542,20 +857,7 @@ export function LabelPreview({
 
       e.preventDefault();
 
-      // Rotate screen movement vector back to label coordinate space
-      let dx = screenDx;
-      let dy = screenDy;
-      if (totalRot === 90) {
-        dx = screenDy;
-        dy = -screenDx;
-      } else if (totalRot === 180) {
-        dx = -screenDx;
-        dy = -screenDy;
-      } else if (totalRot === 270) {
-        dx = -screenDy;
-        dy = screenDx;
-      }
-
+      const { dx, dy } = screenToLabelDelta(screenDx, screenDy, totalRot);
       const prefix = selectedRef.isTypeset ? '^FT' : '^FO';
       const moved = onNudgeField(selectedRef.line, selectedRef.x, selectedRef.y, dx, dy);
       if (moved) {
@@ -565,22 +867,27 @@ export function LabelPreview({
           y: moved.nextY,
           isTypeset: selectedRef.isTypeset,
         });
-        setNudgeToast(`L${selectedRef.line} movido para ${prefix}${moved.nextX},${moved.nextY}`);
+        showToast(`L${selectedRef.line} movido para ${prefix}${moved.nextX},${moved.nextY}`, 1600);
       } else {
-        setNudgeToast(`Coordenada dinâmica na linha ${selectedRef.line} (edite manualmente no ZPL)`);
+        showToast(
+          `Coordenada dinâmica na linha ${selectedRef.line} (edite manualmente no ZPL)`,
+          1800
+        );
       }
-      if (nudgeTimerRef.current !== null) {
-        window.clearTimeout(nudgeTimerRef.current);
-      }
-      nudgeTimerRef.current = window.setTimeout(() => {
-        setNudgeToast(null);
-        nudgeTimerRef.current = null;
-      }, 1600);
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [inspectorEnabled, selectedRef, isListMode, config.rotation, printOrientation, onNudgeField]);
+  }, [
+    inspectorEnabled,
+    inspectorEditEnabled,
+    selectedRef,
+    isListMode,
+    config.rotation,
+    printOrientation,
+    onNudgeField,
+    onUndoCanvasEdit,
+  ]);
 
   const handleToggleCompare = async () => {
     if (compareSnapshotUrl) {
@@ -649,8 +956,70 @@ export function LabelPreview({
     }
   };
 
+  const handlePointerDownLabel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!inspectorEnabled || !inspectorEditEnabled || isListMode || e.button !== 0) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const relY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    const xDots = Math.round(relX * displayWidthDots);
+    const yDots = Math.round(relY * displayHeightDots);
+    const hit = hitTestFieldAt(xDots, yDots);
+    if (!hit) return;
+
+    didDragRef.current = false;
+    setHoveredFieldId(hit.field.id);
+    setSelectedRef({
+      line: hit.field.sourceLine,
+      x: hit.field.x,
+      y: hit.field.y,
+      isTypeset: hit.field.isTypeset,
+    });
+    onInspectFieldLine(hit.field.sourceLine);
+    paperRef.current?.focus({ preventScroll: true });
+
+    setDragState({
+      mode: 'move',
+      field: hit.field,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      curScreenDx: 0,
+      curScreenDy: 0,
+      labelDx: 0,
+      labelDy: 0,
+      shiftKey: e.shiftKey,
+    });
+  };
+
+  const handleStartResize = (
+    e: React.PointerEvent<HTMLDivElement>,
+    field: ZplField,
+    mode: TransformHandle
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    didDragRef.current = false;
+    paperRef.current?.focus({ preventScroll: true });
+    setDragState({
+      mode,
+      field,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      curScreenDx: 0,
+      curScreenDy: 0,
+      labelDx: 0,
+      labelDy: 0,
+      shiftKey: e.shiftKey,
+    });
+  };
+
   const handleClickLabel = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (inspectorEnabled && !isListMode) {
+      if (didDragRef.current) {
+        didDragRef.current = false;
+        return;
+      }
       const rect = e.currentTarget.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -669,6 +1038,8 @@ export function LabelPreview({
           onInspectFieldLine(hit.field.sourceLine);
           // Move keyboard focus to the label preview so ↑↓←→ nudging works immediately
           paperRef.current?.focus({ preventScroll: true });
+        } else {
+          setSelectedRef(null);
         }
       }
       return;
@@ -841,22 +1212,44 @@ export function LabelPreview({
             </button>
           )}
 
-          {/* Visual Inspector Toggle (single view) */}
+          {/* Visual Inspector Toggle + attached Só linha / Editar sub-toggle (single view) */}
           {!isListMode && (
-            <button
-              type="button"
-              onClick={onToggleInspector}
-              aria-pressed={inspectorEnabled}
-              title="Inspetor visual: clique em um elemento para ir à linha e use as setas ↑↓←→ para mover"
-              className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                inspectorEnabled
-                  ? 'bg-blue-700 text-white'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Inspetor</span>
-            </button>
+            <div className="inline-flex items-center">
+              <button
+                type="button"
+                onClick={onToggleInspector}
+                aria-pressed={inspectorEnabled}
+                title="Inspetor visual: clique em um elemento para ver sua linha no ZPL"
+                className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  inspectorEnabled
+                    ? 'bg-blue-700 text-white rounded-l-md'
+                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span className="hidden xl:inline">Inspetor</span>
+              </button>
+              {inspectorEnabled && (
+                <button
+                  type="button"
+                  onClick={onToggleInspectorEdit}
+                  aria-pressed={inspectorEditEnabled}
+                  title={
+                    inspectorEditEnabled
+                      ? 'Modo editar ativo: arraste, redimensione pelas alças ou use ↑↓←→. Clique para voltar a só inspecionar a linha.'
+                      : 'Modo só linha ativo: clique apenas mostra a linha no código. Clique para liberar edição no canvas.'
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-medium border-l transition-colors whitespace-nowrap shrink-0 rounded-r-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                    inspectorEditEnabled
+                      ? 'bg-emerald-700 text-white border-emerald-800 hover:bg-emerald-800'
+                      : 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+                  }`}
+                >
+                  <Move className="w-3 h-3" />
+                  <span>{inspectorEditEnabled ? 'Editar' : 'Só linha'}</span>
+                </button>
+              )}
+            </div>
           )}
 
           {/* Before / After Visual Comparator Toggle (single view) */}
@@ -1393,19 +1786,29 @@ export function LabelPreview({
               <div
                 ref={paperRef}
                 tabIndex={-1}
+                onPointerDown={handlePointerDownLabel}
+                onDragStart={(e) => e.preventDefault()}
                 onMouseMove={(e) => handleMouseMoveLabel(e)}
                 onMouseLeave={() => {
                   setHoverCoords(null);
-                  setHoveredFieldId(null);
+                  if (!dragState) setHoveredFieldId(null);
                 }}
                 onClick={handleClickLabel}
                 title={
                   inspectorEnabled
-                    ? 'Clique em qualquer campo destacado para selecionar e mover com ↑↓←→'
+                    ? inspectorEditEnabled
+                      ? 'Arraste para mover, puxe as alças para redimensionar ou use ↑↓←→ (Ctrl+Z desfaz)'
+                      : 'Modo só linha: clique em um campo para ver onde está no ZPL'
                     : 'Clique em qualquer ponto da etiqueta para copiar ^FOx,y'
                 }
-                className={`relative bg-white rounded-[4px] overflow-hidden label-paper-shadow outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
-                  inspectorEnabled ? 'cursor-pointer' : 'cursor-crosshair'
+                className={`relative bg-white rounded-[4px] label-paper-shadow outline-none select-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+                  inspectorEnabled
+                    ? inspectorEditEnabled
+                      ? dragState?.mode === 'move'
+                        ? 'cursor-grabbing touch-none'
+                        : 'cursor-move touch-none'
+                      : 'cursor-pointer'
+                    : 'cursor-crosshair'
                 }`}
                 style={{
                   width: `${renderedPxW}px`,
@@ -1415,7 +1818,7 @@ export function LabelPreview({
                 {/* Local Engine Canvas (kept mounted so ref stays stable) */}
                 <canvas
                   ref={canvasRef}
-                  className={`block w-full h-full ${
+                  className={`pointer-events-none block w-full h-full rounded-[4px] ${
                     config.engine === 'local' ? 'opacity-100' : 'hidden'
                   }`}
                 />
@@ -1426,7 +1829,9 @@ export function LabelPreview({
                     src={labelaryImageUrl}
                     alt="Etiqueta renderizada pela API Labelary"
                     referrerPolicy="no-referrer"
-                    className="block w-full h-full object-contain bg-white"
+                    draggable={false}
+                    onDragStart={(e) => e.preventDefault()}
+                    className="pointer-events-none select-none block w-full h-full rounded-[4px] object-contain bg-white"
                   />
                 )}
 
@@ -1499,7 +1904,7 @@ export function LabelPreview({
                   </div>
                 )}
 
-                {/* Bidirectional Cursor Highlight + Visual Inspector Overlays (pure pointer-events-none; hit-testing runs geometrically on container) */}
+                {/* Bidirectional Cursor Highlight + Visual Inspector Overlays & Interactive Resize Handles */}
                 {overlayFields.map(({ field, box, isHollowFrame }) => {
                   const isSelected =
                     inspectorEnabled &&
@@ -1512,26 +1917,92 @@ export function LabelPreview({
                     highlightedLine >= field.sourceLine &&
                     highlightedLine <= field.endLine;
                   const isHovered = inspectorEnabled && hoveredFieldId === field.id;
+                  const isDraggingThis =
+                    dragState !== null &&
+                    dragState.field.sourceLine === field.sourceLine &&
+                    dragState.field.x === field.x &&
+                    dragState.field.y === field.y;
 
                   if (!inspectorEnabled && !isActiveFromEditor) return null;
                   // Keep hollow outer frames unobtrusive until hovered, selected, or active in editor
                   if (isHollowFrame && !isHovered && !isSelected && !isActiveFromEditor) return null;
 
-                  const leftPct = (box.x / Math.max(1, displayWidthDots)) * 100;
-                  const topPct = (box.y / Math.max(1, displayHeightDots)) * 100;
-                  const widthPct = Math.max(0.8, (box.width / Math.max(1, displayWidthDots)) * 100);
-                  const heightPct = Math.max(0.8, (box.height / Math.max(1, displayHeightDots)) * 100);
+                  const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
+                  const canResize =
+                    inspectorEditEnabled && isSelected && totalRot === 0 && field.kind !== 'graphic';
+                  const isProportionalOnly = Boolean(
+                    field.graphicCircle ||
+                      (field.kind === 'barcode' &&
+                        field.barcode &&
+                        (field.barcode.type === 'qrcode' ||
+                          field.barcode.type === 'datamatrix' ||
+                          field.barcode.type === 'aztec'))
+                  );
+
+                  let liveBox = box;
+                  if (isDraggingThis && dragState) {
+                    if (dragState.mode === 'move') {
+                      liveBox = {
+                        ...box,
+                        x: Math.max(0, box.x + dragState.curScreenDx),
+                        y: Math.max(0, box.y + dragState.curScreenDy),
+                      };
+                    } else if (totalRot === 0) {
+                      liveBox = computeResizedGeometry(
+                        dragState.mode,
+                        dragState.field,
+                        dragState.labelDx,
+                        dragState.labelDy
+                      ).nextBox;
+                    }
+                  }
+
+                  const leftPct = (liveBox.x / Math.max(1, displayWidthDots)) * 100;
+                  const topPct = (liveBox.y / Math.max(1, displayHeightDots)) * 100;
+                  const widthPct = Math.max(0.8, (liveBox.width / Math.max(1, displayWidthDots)) * 100);
+                  const heightPct = Math.max(0.8, (liveBox.height / Math.max(1, displayHeightDots)) * 100);
                   const tagInsideTop = topPct < 6;
+
+                  const handles: { id: TransformHandle; className: string; cursor: string }[] = isProportionalOnly
+                    ? [
+                        { id: 'nw', className: '-left-1.5 -top-1.5', cursor: 'nwse-resize' },
+                        { id: 'ne', className: '-right-1.5 -top-1.5', cursor: 'nesw-resize' },
+                        { id: 'se', className: '-right-1.5 -bottom-1.5', cursor: 'nwse-resize' },
+                        { id: 'sw', className: '-left-1.5 -bottom-1.5', cursor: 'nesw-resize' },
+                      ]
+                    : [
+                        { id: 'nw', className: '-left-1.5 -top-1.5', cursor: 'nwse-resize' },
+                        { id: 'n', className: 'left-1/2 -translate-x-1/2 -top-1.5', cursor: 'ns-resize' },
+                        { id: 'ne', className: '-right-1.5 -top-1.5', cursor: 'nesw-resize' },
+                        { id: 'e', className: '-right-1.5 top-1/2 -translate-y-1/2', cursor: 'ew-resize' },
+                        { id: 'se', className: '-right-1.5 -bottom-1.5', cursor: 'nwse-resize' },
+                        { id: 's', className: 'left-1/2 -translate-x-1/2 -bottom-1.5', cursor: 'ns-resize' },
+                        { id: 'sw', className: '-left-1.5 -bottom-1.5', cursor: 'nesw-resize' },
+                        { id: 'w', className: '-left-1.5 top-1/2 -translate-y-1/2', cursor: 'ew-resize' },
+                      ];
+
+                  const liveOriginX =
+                    isDraggingThis && dragState && (dragState.mode === 'move' || dragState.mode.includes('w'))
+                      ? Math.max(0, Math.round(field.x + dragState.labelDx))
+                      : field.x;
+                  const liveOriginY =
+                    isDraggingThis && dragState && (dragState.mode === 'move' || dragState.mode.includes('n'))
+                      ? Math.max(0, Math.round(field.y + dragState.labelDy))
+                      : field.y;
 
                   return (
                     <div
                       key={field.id}
                       aria-hidden="true"
-                      className={`pointer-events-none absolute transition-colors ${
+                      className={`pointer-events-none absolute ${
+                        isDraggingThis ? 'transition-none' : 'transition-colors'
+                      } ${
                         isSelected
-                          ? isHollowFrame
-                            ? 'border-2 border-emerald-600 bg-transparent z-20'
-                            : 'border-2 border-emerald-600 bg-emerald-500/15 z-20'
+                          ? isDraggingThis
+                            ? 'border-2 border-dashed border-emerald-600 bg-emerald-500/15 z-30'
+                            : isHollowFrame
+                              ? 'border-2 border-emerald-600 bg-transparent z-20'
+                              : 'border-2 border-emerald-600 bg-emerald-500/12 z-20'
                           : isHovered
                             ? isHollowFrame
                               ? 'border-2 border-blue-600 bg-transparent z-20'
@@ -1551,15 +2022,31 @@ export function LabelPreview({
                     >
                       {(isSelected || isHovered || (isActiveFromEditor && !hoveredFieldId && !selectedRef)) && (
                         <span
-                          className={`pointer-events-none absolute left-0 px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white rounded shadow-sm whitespace-nowrap ${
-                            isSelected ? 'bg-emerald-700' : 'bg-blue-700'
-                          } ${tagInsideTop ? 'top-0.5' : '-top-5'}`}
+                          className={`pointer-events-none absolute px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white rounded shadow-sm whitespace-nowrap ${
+                            leftPct > 50 ? 'right-0' : 'left-0'
+                          } ${isSelected ? 'bg-emerald-700' : 'bg-blue-700'} ${
+                            tagInsideTop ? 'top-0.5' : '-top-5'
+                          }`}
                         >
                           L{field.sourceLine} · {field.isTypeset ? '^FT' : '^FO'}
-                          {field.x},{field.y}
-                          {isSelected ? ' · ↑↓←→' : ''}
+                          {liveOriginX},{liveOriginY}
+                          {isDraggingThis && dragState?.mode !== 'move'
+                            ? ` · ${Math.round(liveBox.width)}×${Math.round(liveBox.height)}`
+                            : isSelected && inspectorEditEnabled && !isDraggingThis
+                              ? ' · ↑↓←→'
+                              : ''}
                         </span>
                       )}
+
+                      {canResize &&
+                        handles.map((h) => (
+                          <div
+                            key={h.id}
+                            onPointerDown={(e) => handleStartResize(e, field, h.id)}
+                            className={`pointer-events-auto touch-none absolute w-2.5 h-2.5 bg-white border-[1.5px] border-emerald-700 rounded-[2px] shadow-xs hover:bg-emerald-100 ${h.className}`}
+                            style={{ cursor: h.cursor }}
+                          />
+                        ))}
                     </div>
                   );
                 })}
@@ -1594,12 +2081,18 @@ export function LabelPreview({
             <span className="text-blue-700 dark:text-blue-400 font-medium">
               Inspetor · Linha {hoveredFieldObj.field.sourceLine} ·{' '}
               {getFieldKindLabel(hoveredFieldObj.field.kind)} · ^FO{hoveredFieldObj.field.x},
-              {hoveredFieldObj.field.y} (clique para selecionar e mover com ↑↓←→)
+              {hoveredFieldObj.field.y}
+              {inspectorEditEnabled
+                ? ' (arraste, redimensione ou clique para ↑↓←→)'
+                : ' (clique para destacar a linha no código)'}
             </span>
           ) : selectedRef && inspectorEnabled ? (
             <span className="text-emerald-700 dark:text-emerald-400 font-medium">
               Selecionado: L{selectedRef.line} · {selectedRef.isTypeset ? '^FT' : '^FO'}
-              {selectedRef.x},{selectedRef.y} · use ↑↓←→ (Shift = 10 dots) ou Esc
+              {selectedRef.x},{selectedRef.y}
+              {inspectorEditEnabled
+                ? ' · arraste, use alças ou ↑↓←→ (Shift = 10 dots) · Ctrl+Z desfaz'
+                : ' · modo só linha'}
             </span>
           ) : hoverCoords ? (
             <span>
@@ -1609,7 +2102,9 @@ export function LabelPreview({
             </span>
           ) : inspectorEnabled ? (
             <span>
-              Modo Inspetor ativo: clique em um campo para ir à linha e mover com ↑↓←→ (Shift = 10 dots)
+              {inspectorEditEnabled
+                ? 'Inspetor (Editar): arraste campos, puxe as alças ou use ↑↓←→ (Ctrl+Z desfaz)'
+                : 'Inspetor (Só linha): clique em um campo para ver sua linha no ZPL sem alterar nada'}
             </span>
           ) : (
             <span>

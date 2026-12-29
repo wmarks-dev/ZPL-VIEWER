@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -144,9 +144,9 @@ export function ZplEditor({
   onShareLink,
 }: ZplEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const gutterRef = useRef<HTMLDivElement | null>(null);
-  const highlightRef = useRef<HTMLPreElement | null>(null);
-  const activeLineLayerRef = useRef<HTMLDivElement | null>(null);
+  const gutterInnerRef = useRef<HTMLDivElement | null>(null);
+  const highlightInnerRef = useRef<HTMLPreElement | null>(null);
+  const activeLineInnerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [copied, setCopied] = useState(false);
@@ -184,12 +184,13 @@ export function ZplEditor({
 
   // Syntax highlighting enabled cleanly up to 60 KB so giant ^GFA logos stay fast
   const highlightEnabled = value.length <= 60_000;
+  const normalizedHighlightSource = useMemo(() => value.replace(/\r\n?/g, '\n'), [value]);
   const highlightedContent = useMemo(
     () =>
       highlightEnabled
-        ? renderHighlightedZpl(value, searchMatches, activeMatchIdx)
+        ? renderHighlightedZpl(normalizedHighlightSource, searchMatches, activeMatchIdx)
         : null,
-    [highlightEnabled, value, searchMatches, activeMatchIdx]
+    [highlightEnabled, normalizedHighlightSource, searchMatches, activeMatchIdx]
   );
 
   const excelPreview = useMemo(() => {
@@ -287,16 +288,7 @@ export function ZplEditor({
         (jumpToLineRequest.line - 1) * lineHeightPx - textarea.clientHeight * 0.35
       );
       textarea.scrollTop = targetY;
-      if (gutterRef.current) {
-        gutterRef.current.scrollTop = targetY;
-      }
-      if (highlightRef.current) {
-        highlightRef.current.scrollTop = targetY;
-        highlightRef.current.scrollLeft = textarea.scrollLeft;
-      }
-      if (activeLineLayerRef.current) {
-        activeLineLayerRef.current.scrollTop = targetY;
-      }
+      syncScrollLayers();
       onCursorLineChange(jumpToLineRequest.line);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -333,14 +325,7 @@ export function ZplEditor({
     const lineHeightPx = 22;
     const targetY = Math.max(0, (line - 1) * lineHeightPx - ta.clientHeight * 0.35);
     ta.scrollTop = targetY;
-    if (gutterRef.current) gutterRef.current.scrollTop = targetY;
-    if (highlightRef.current) {
-      highlightRef.current.scrollTop = targetY;
-      highlightRef.current.scrollLeft = ta.scrollLeft;
-    }
-    if (activeLineLayerRef.current) {
-      activeLineLayerRef.current.scrollTop = targetY;
-    }
+    syncScrollLayers();
     onCursorLineChange(line);
   };
 
@@ -378,19 +363,28 @@ export function ZplEditor({
     setActiveMatchIdx(0);
   };
 
-  const handleScroll = () => {
+  const syncScrollLayers = () => {
     const ta = textareaRef.current;
     if (!ta) return;
-    if (gutterRef.current) {
-      gutterRef.current.scrollTop = ta.scrollTop;
+    const st = ta.scrollTop;
+    const sl = ta.scrollLeft;
+    if (gutterInnerRef.current) {
+      gutterInnerRef.current.style.transform = `translate3d(0, ${-st}px, 0)`;
     }
-    if (highlightRef.current) {
-      highlightRef.current.scrollTop = ta.scrollTop;
-      highlightRef.current.scrollLeft = ta.scrollLeft;
+    if (highlightInnerRef.current) {
+      highlightInnerRef.current.style.transform = `translate3d(${-sl}px, ${-st}px, 0)`;
     }
-    if (activeLineLayerRef.current) {
-      activeLineLayerRef.current.scrollTop = ta.scrollTop;
+    if (activeLineInnerRef.current) {
+      activeLineInnerRef.current.style.transform = `translate3d(0, ${-st}px, 0)`;
     }
+  };
+
+  useLayoutEffect(() => {
+    syncScrollLayers();
+  }, [value, activeLine, highlightEnabled, editorTab]);
+
+  const handleScroll = () => {
+    syncScrollLayers();
   };
 
   const syncCursorLine = (target: HTMLTextAreaElement) => {
@@ -409,16 +403,7 @@ export function ZplEditor({
       const lineHeightPx = 22;
       const targetY = Math.max(0, (line - 1) * lineHeightPx - textarea.clientHeight * 0.35);
       textarea.scrollTop = targetY;
-      if (gutterRef.current) {
-        gutterRef.current.scrollTop = targetY;
-      }
-      if (highlightRef.current) {
-        highlightRef.current.scrollTop = targetY;
-        highlightRef.current.scrollLeft = textarea.scrollLeft;
-      }
-      if (activeLineLayerRef.current) {
-        activeLineLayerRef.current.scrollTop = targetY;
-      }
+      syncScrollLayers();
       onCursorLineChange(line);
     });
   };
@@ -799,36 +784,40 @@ export function ZplEditor({
       {editorTab === 'code' ? (
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
           <div
-            ref={gutterRef}
             aria-hidden="true"
-            className="select-none overflow-hidden py-4 pl-2 pr-2.5 text-right font-mono text-[12px] leading-[22px] tabular-nums text-slate-400 dark:text-slate-600 bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
+            className="select-none overflow-hidden relative bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
           >
-            {lineNumbers.map((num) => (
-              <div
-                key={num}
-                className={
-                  activeLine === num
-                    ? 'h-[22px] leading-[22px] text-blue-700 dark:text-blue-300 font-semibold bg-blue-100/85 dark:bg-blue-900/40 -ml-2 -mr-2.5 pl-2 pr-2.5 rounded-l-xs'
-                    : 'h-[22px] leading-[22px]'
-                }
-              >
-                {num}
-              </div>
-            ))}
+            <div
+              ref={gutterInnerRef}
+              className="py-4 pl-2 pr-2.5 text-right font-mono text-[12px] leading-[22px] tabular-nums text-slate-400 dark:text-slate-600 will-change-transform"
+            >
+              {lineNumbers.map((num) => (
+                <div
+                  key={num}
+                  className={
+                    activeLine === num
+                      ? 'h-[22px] leading-[22px] text-blue-700 dark:text-blue-300 font-semibold bg-blue-100/85 dark:bg-blue-900/40 -ml-2 -mr-2.5 pl-2 pr-2.5 rounded-l-xs'
+                      : 'h-[22px] leading-[22px]'
+                  }
+                >
+                  {num}
+                </div>
+              ))}
+            </div>
           </div>
 
           <div className="relative flex-1 min-w-0 h-full overflow-hidden">
-            {/* Full-width active line highlight band (stays visible even when editor is unfocused during Inspector nudging) */}
-            {activeLine !== null && (
+            {/* Full-width active line highlight band (always mounted & transform-synced for zero scroll drift) */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 overflow-hidden"
+            >
               <div
-                ref={activeLineLayerRef}
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 overflow-hidden"
+                ref={activeLineInnerRef}
+                className="relative will-change-transform"
+                style={{ height: `${lineNumbers.length * 22 + 32}px` }}
               >
-                <div
-                  className="relative"
-                  style={{ height: `${lineNumbers.length * 22 + 32}px` }}
-                >
+                {activeLine !== null && (
                   <div
                     className="absolute left-0 right-0 bg-blue-100/75 dark:bg-blue-900/35 border-y border-blue-200/80 dark:border-blue-800/60"
                     style={{
@@ -836,18 +825,23 @@ export function ZplEditor({
                       height: '22px',
                     }}
                   />
-                </div>
+                )}
               </div>
-            )}
+            </div>
 
             {highlightEnabled && (
-              <pre
-                ref={highlightRef}
+              <div
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 m-0 py-4 px-4 font-mono text-[13px] leading-[22px] text-slate-800 dark:text-slate-100 whitespace-pre overflow-hidden"
+                className="pointer-events-none absolute inset-0 overflow-hidden"
               >
-                {highlightedContent}
-              </pre>
+                <pre
+                  ref={highlightInnerRef}
+                  style={{ tabSize: 2 }}
+                  className="m-0 py-4 px-4 font-mono text-[13px] leading-[22px] text-slate-800 dark:text-slate-100 whitespace-pre will-change-transform"
+                >
+                  {highlightedContent}
+                </pre>
+              </div>
             )}
 
             <textarea
@@ -865,8 +859,9 @@ export function ZplEditor({
               spellCheck={false}
               autoCapitalize="off"
               autoCorrect="off"
+              style={{ tabSize: 2 }}
               placeholder="Cole seu código ZPL aqui (ex: ^XA ^FO40,40 ^A0N,40,40 ^FDOlá Mundo^FS ^XZ) ou arraste um arquivo .zpl..."
-              className={`studio-scroll relative z-10 w-full h-full resize-none py-4 px-4 font-mono text-[13px] leading-[22px] bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto ${
+              className={`studio-scroll block absolute inset-0 z-10 w-full h-full resize-none m-0 border-0 py-4 px-4 font-mono text-[13px] leading-[22px] bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto ${
                 highlightEnabled
                   ? 'text-transparent caret-slate-900 dark:caret-slate-100 selection:bg-blue-600/20 dark:selection:bg-blue-400/25'
                   : 'text-slate-800 dark:text-slate-100'

@@ -29,6 +29,11 @@ import {
 } from './zpl/velocityEngine';
 import { nudgeFieldOriginOnLine } from './zpl/nudge';
 import {
+  applyFieldTransform,
+  type FieldTransformPatch,
+  type TransformResult,
+} from './zpl/transform';
+import {
   buildShareUrl,
   readSharePayloadFromHash,
   type SharePayload,
@@ -164,6 +169,7 @@ export default function App() {
 
   // Visual Inspector & Safe Margin state
   const [inspectorEnabled, setInspectorEnabled] = useState<boolean>(false);
+  const [inspectorEditEnabled, setInspectorEditEnabled] = useState<boolean>(false);
   const [showSafeMargin, setShowSafeMargin] = useState<boolean>(false);
   const [safeMarginMm, setSafeMarginMm] = useState<number>(2);
   const [editorCursorLine, setEditorCursorLine] = useState<number | null>(null);
@@ -175,6 +181,7 @@ export default function App() {
   const [zebrashPages, setZebrashPages] = useState<string[]>([]);
   const [localInitializing, setLocalInitializing] = useState<boolean>(true);
   const zplRef = useRef<string>(zpl);
+  const undoStackRef = useRef<string[]>([]);
   const lastCommittedRenderRef = useRef<string | null>(null);
   const [currentRenderUrl, setCurrentRenderUrl] = useState<string | null>(null);
   const [previousSnapshotUrl, setPreviousSnapshotUrl] = useState<string | null>(null);
@@ -861,6 +868,13 @@ export default function App() {
     }));
   };
 
+  const pushUndoSnapshot = useCallback((snapshot: string) => {
+    const stack = undoStackRef.current;
+    if (stack.length > 0 && stack[stack.length - 1] === snapshot) return;
+    stack.push(snapshot);
+    if (stack.length > 40) stack.shift();
+  }, []);
+
   const handleNudgeField = useCallback(
     (
       line: number,
@@ -869,14 +883,39 @@ export default function App() {
       dx: number,
       dy: number
     ): { nextX: number; nextY: number } | null => {
-      const res = nudgeFieldOriginOnLine(zplRef.current, line, oldX, oldY, dx, dy);
+      const prev = zplRef.current;
+      const res = nudgeFieldOriginOnLine(prev, line, oldX, oldY, dx, dy);
       if (!res) return null;
+      pushUndoSnapshot(prev);
       zplRef.current = res.updated;
       setZpl(res.updated);
       return { nextX: res.nextX, nextY: res.nextY };
     },
-    []
+    [pushUndoSnapshot]
   );
+
+  const handleTransformField = useCallback(
+    (patch: FieldTransformPatch): TransformResult | null => {
+      const prev = zplRef.current;
+      const res = applyFieldTransform(prev, patch);
+      if (!res) return null;
+      pushUndoSnapshot(prev);
+      zplRef.current = res.updated;
+      setZpl(res.updated);
+      return res;
+    },
+    [pushUndoSnapshot]
+  );
+
+  const handleUndoCanvasEdit = useCallback((): boolean => {
+    const stack = undoStackRef.current;
+    if (stack.length === 0) return false;
+    const prev = stack.pop();
+    if (prev === undefined) return false;
+    zplRef.current = prev;
+    setZpl(prev);
+    return true;
+  }, []);
 
   const handleSaveDraft = (name: string) => {
     const newDraft: SavedDraft = {
@@ -1561,9 +1600,16 @@ export default function App() {
             printOrientation={activeParsedLabel?.printOrientation ?? 'N'}
             highlightedLine={editorCursorLine}
             inspectorEnabled={inspectorEnabled}
-            onToggleInspector={() => setInspectorEnabled((v) => !v)}
+            inspectorEditEnabled={inspectorEditEnabled}
+            onToggleInspector={() => {
+              setInspectorEditEnabled(false);
+              setInspectorEnabled((v) => !v);
+            }}
+            onToggleInspectorEdit={() => setInspectorEditEnabled((v) => !v)}
             onInspectFieldLine={handleInspectFieldLine}
             onNudgeField={handleNudgeField}
+            onTransformField={handleTransformField}
+            onUndoCanvasEdit={handleUndoCanvasEdit}
             showSafeMargin={showSafeMargin}
             safeMarginMm={safeMarginMm}
             onToggleSafeMargin={() => setShowSafeMargin((v) => !v)}
