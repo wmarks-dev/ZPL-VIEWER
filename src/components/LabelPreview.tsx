@@ -8,6 +8,7 @@ import {
   Crosshair,
   Download,
   FileDown,
+  GitCompare,
   Grid,
   Loader2,
   Maximize2,
@@ -17,6 +18,7 @@ import {
   Ruler,
   Scan,
   Square,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -49,10 +51,24 @@ interface LabelPreviewProps {
   inspectorEnabled: boolean;
   onToggleInspector: () => void;
   onInspectFieldLine: (line: number) => void;
+  onNudgeField: (
+    line: number,
+    oldX: number,
+    oldY: number,
+    dx: number,
+    dy: number
+  ) => { nextX: number; nextY: number } | null;
   showSafeMargin: boolean;
   safeMarginMm: number;
   onToggleSafeMargin: () => void;
   onChangeSafeMarginMm: (mm: number) => void;
+  // Auto-size from ^PW / ^LL
+  suggestedSize: { widthDots: number; heightDots: number } | null;
+  onApplySuggestedSize: () => void;
+  // Before / After snapshot provider & auto-tracked renders
+  onCaptureSnapshot: () => Promise<string | null>;
+  currentRenderUrl: string | null;
+  previousSnapshotUrl: string | null;
   // Existing actions
   onChangeLabelIndex: (nextIndex: number) => void;
   onChangeViewMode: (mode: PreviewViewMode) => void;
@@ -146,6 +162,100 @@ function getFieldKindLabel(kind: ZplField['kind']): string {
   return 'Gráfico';
 }
 
+function loadImgElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('image load failed'));
+    img.src = src;
+  });
+}
+
+async function computeVisualDiff(
+  beforeSrc: string,
+  afterSrc: string
+): Promise<{ diffUrl: string; changedPct: number; changedPixels: number }> {
+  const [beforeImg, afterImg] = await Promise.all([
+    loadImgElement(beforeSrc),
+    loadImgElement(afterSrc),
+  ]);
+
+  const w = Math.max(1, Math.min(1200, Math.max(beforeImg.naturalWidth, afterImg.naturalWidth)));
+  const h = Math.max(1, Math.min(1600, Math.max(beforeImg.naturalHeight, afterImg.naturalHeight)));
+
+  const canvasA = document.createElement('canvas');
+  canvasA.width = w;
+  canvasA.height = h;
+  const ctxA = canvasA.getContext('2d');
+
+  const canvasB = document.createElement('canvas');
+  canvasB.width = w;
+  canvasB.height = h;
+  const ctxB = canvasB.getContext('2d');
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const ctxOut = out.getContext('2d');
+
+  if (!ctxA || !ctxB || !ctxOut) {
+    return { diffUrl: afterSrc, changedPct: 0, changedPixels: 0 };
+  }
+
+  ctxA.fillStyle = '#ffffff';
+  ctxA.fillRect(0, 0, w, h);
+  ctxA.drawImage(beforeImg, 0, 0, beforeImg.naturalWidth, beforeImg.naturalHeight);
+
+  ctxB.fillStyle = '#ffffff';
+  ctxB.fillRect(0, 0, w, h);
+  ctxB.drawImage(afterImg, 0, 0, afterImg.naturalWidth, afterImg.naturalHeight);
+
+  const dataA = ctxA.getImageData(0, 0, w, h).data;
+  const dataB = ctxB.getImageData(0, 0, w, h).data;
+  const outImg = ctxOut.createImageData(w, h);
+  const outData = outImg.data;
+
+  let changedPixels = 0;
+  for (let i = 0; i < dataA.length; i += 4) {
+    const lumA = (dataA[i] * 299 + dataA[i + 1] * 587 + dataA[i + 2] * 114) / 1000;
+    const lumB = (dataB[i] * 299 + dataB[i + 1] * 587 + dataB[i + 2] * 114) / 1000;
+    const inkA = lumA < 200;
+    const inkB = lumB < 200;
+
+    if (inkA && !inkB) {
+      // Present only in "Antes" -> red
+      outData[i] = 220;
+      outData[i + 1] = 38;
+      outData[i + 2] = 38;
+      outData[i + 3] = 255;
+      changedPixels++;
+    } else if (!inkA && inkB) {
+      // Present only in "Depois" -> emerald green
+      outData[i] = 5;
+      outData[i + 1] = 150;
+      outData[i + 2] = 105;
+      outData[i + 3] = 255;
+      changedPixels++;
+    } else if (inkA && inkB) {
+      // Unchanged ink -> subtle slate gray so changes pop cleanly
+      outData[i] = 180;
+      outData[i + 1] = 188;
+      outData[i + 2] = 200;
+      outData[i + 3] = 255;
+    } else {
+      // Paper background stays crisp white
+      outData[i] = 255;
+      outData[i + 1] = 255;
+      outData[i + 2] = 255;
+      outData[i + 3] = 255;
+    }
+  }
+
+  ctxOut.putImageData(outImg, 0, 0);
+  const changedPct = Number(((changedPixels / (w * h)) * 100).toFixed(2));
+  return { diffUrl: out.toDataURL('image/png'), changedPct, changedPixels };
+}
+
 export function LabelPreview({
   config,
   canvasRef,
@@ -163,10 +273,16 @@ export function LabelPreview({
   inspectorEnabled,
   onToggleInspector,
   onInspectFieldLine,
+  onNudgeField,
   showSafeMargin,
   safeMarginMm,
   onToggleSafeMargin,
   onChangeSafeMarginMm,
+  suggestedSize,
+  onApplySuggestedSize,
+  onCaptureSnapshot,
+  currentRenderUrl,
+  previousSnapshotUrl,
   onChangeLabelIndex,
   onChangeViewMode,
   onDownloadPagePng,
@@ -178,6 +294,8 @@ export function LabelPreview({
   onLoadDefaultTemplate,
 }: LabelPreviewProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const paperRef = useRef<HTMLDivElement | null>(null);
+  const nudgeTimerRef = useRef<number | null>(null);
   const [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit');
   const [manualZoom, setManualZoom] = useState<number>(1);
   const [fitScale, setFitScale] = useState<number>(0.55);
@@ -186,6 +304,24 @@ export function LabelPreview({
   const [copiedImg, setCopiedImg] = useState<boolean>(false);
   const [copiedCoords, setCopiedCoords] = useState<string | null>(null);
   const [hoveredFieldId, setHoveredFieldId] = useState<number | null>(null);
+  const [selectedRef, setSelectedRef] = useState<{
+    line: number;
+    x: number;
+    y: number;
+    isTypeset: boolean;
+  } | null>(null);
+  const [nudgeToast, setNudgeToast] = useState<string | null>(null);
+
+  // Before / After comparator state
+  const [compareSnapshotUrl, setCompareSnapshotUrl] = useState<string | null>(null);
+  const [compareMode, setCompareMode] = useState<'curtain' | 'diff' | 'side'>('curtain');
+  const [compareSplitPct, setCompareSplitPct] = useState<number>(50);
+  const [diffResult, setDiffResult] = useState<{
+    url: string;
+    changedPct: number;
+    changedPixels: number;
+  } | null>(null);
+
   const [hoverCoords, setHoverCoords] = useState<{
     xDots: number;
     yDots: number;
@@ -195,6 +331,7 @@ export function LabelPreview({
   } | null>(null);
 
   const isListMode = config.viewMode === 'list' && totalLabels > 1;
+  const isSideBySide = !isListMode && Boolean(compareSnapshotUrl) && compareMode === 'side';
   const isSwapped = config.rotation === 90 || config.rotation === 270;
   const displayWidthDots = isSwapped ? heightDots : widthDots;
   const displayHeightDots = isSwapped ? widthDots : heightDots;
@@ -212,9 +349,13 @@ export function LabelPreview({
     if (!el) return;
 
     const updateFit = () => {
-      const padding = !isListMode && showRulers ? 96 : 64;
-      const availW = Math.max(160, el.clientWidth - padding);
-      const availH = Math.max(160, el.clientHeight - padding);
+      const padding = !isListMode && !isSideBySide && showRulers ? 96 : 64;
+      const availW = isSideBySide
+        ? Math.max(140, (el.clientWidth - padding - 28) / 2)
+        : Math.max(160, el.clientWidth - padding);
+      const availH = isSideBySide
+        ? Math.max(160, el.clientHeight - padding - 28)
+        : Math.max(160, el.clientHeight - padding);
       const scaleW = availW / Math.max(1, displayWidthDots);
       const scaleH = availH / Math.max(1, displayHeightDots);
       const computed = isListMode
@@ -227,7 +368,16 @@ export function LabelPreview({
     const observer = new ResizeObserver(updateFit);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [displayWidthDots, displayHeightDots, showRulers, isListMode]);
+  }, [displayWidthDots, displayHeightDots, showRulers, isListMode, isSideBySide]);
+
+  // Repaint the visible canvas whenever switching back from side-by-side or list mode
+  useEffect(() => {
+    if (config.engine !== 'local' || isListMode || isSideBySide) return;
+    if (!currentRenderUrl || !canvasRef.current) return;
+    drawDataUrlToCanvas(canvasRef.current, currentRenderUrl, 0).catch(() => {
+      // Ignore canceled image decode
+    });
+  }, [config.engine, isListMode, isSideBySide, currentRenderUrl, canvasRef]);
 
   const activeScale = zoomMode === 'fit' ? fitScale : manualZoom;
   const renderedPxW = Math.round(displayWidthDots * activeScale);
@@ -314,6 +464,150 @@ export function LabelPreview({
     [inspectorEnabled, overlayFields, hoveredFieldId]
   );
 
+  // Clear selected Inspector field when leaving Inspector mode
+  useEffect(() => {
+    if (!inspectorEnabled) {
+      setSelectedRef(null);
+    }
+  }, [inspectorEnabled]);
+
+  // Clear nudge toast timer on unmount
+  useEffect(() => {
+    return () => {
+      if (nudgeTimerRef.current !== null) {
+        window.clearTimeout(nudgeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Recompute pixel diff whenever "Antes" snapshot or live render changes
+  useEffect(() => {
+    if (!compareSnapshotUrl || !currentRenderUrl) {
+      setDiffResult(null);
+      return;
+    }
+    if (compareSnapshotUrl === currentRenderUrl) {
+      setDiffResult({ url: currentRenderUrl, changedPct: 0, changedPixels: 0 });
+      return;
+    }
+    let cancelled = false;
+    computeVisualDiff(compareSnapshotUrl, currentRenderUrl)
+      .then((res) => {
+        if (!cancelled) {
+          setDiffResult({
+            url: res.diffUrl,
+            changedPct: res.changedPct,
+            changedPixels: res.changedPixels,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDiffResult(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [compareSnapshotUrl, currentRenderUrl]);
+
+  // Arrow-key nudging for the currently selected Inspector field
+  useEffect(() => {
+    if (!inspectorEnabled || !selectedRef || isListMode) return;
+    const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setSelectedRef(null);
+        return;
+      }
+
+      const step = e.shiftKey ? 10 : 1;
+      let screenDx = 0;
+      let screenDy = 0;
+      if (e.key === 'ArrowLeft') screenDx = -step;
+      else if (e.key === 'ArrowRight') screenDx = step;
+      else if (e.key === 'ArrowUp') screenDy = -step;
+      else if (e.key === 'ArrowDown') screenDy = step;
+      else return;
+
+      e.preventDefault();
+
+      // Rotate screen movement vector back to label coordinate space
+      let dx = screenDx;
+      let dy = screenDy;
+      if (totalRot === 90) {
+        dx = screenDy;
+        dy = -screenDx;
+      } else if (totalRot === 180) {
+        dx = -screenDx;
+        dy = -screenDy;
+      } else if (totalRot === 270) {
+        dx = -screenDy;
+        dy = screenDx;
+      }
+
+      const prefix = selectedRef.isTypeset ? '^FT' : '^FO';
+      const moved = onNudgeField(selectedRef.line, selectedRef.x, selectedRef.y, dx, dy);
+      if (moved) {
+        setSelectedRef({
+          line: selectedRef.line,
+          x: moved.nextX,
+          y: moved.nextY,
+          isTypeset: selectedRef.isTypeset,
+        });
+        setNudgeToast(`L${selectedRef.line} movido para ${prefix}${moved.nextX},${moved.nextY}`);
+      } else {
+        setNudgeToast(`Coordenada dinâmica na linha ${selectedRef.line} (edite manualmente no ZPL)`);
+      }
+      if (nudgeTimerRef.current !== null) {
+        window.clearTimeout(nudgeTimerRef.current);
+      }
+      nudgeTimerRef.current = window.setTimeout(() => {
+        setNudgeToast(null);
+        nudgeTimerRef.current = null;
+      }, 1600);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [inspectorEnabled, selectedRef, isListMode, config.rotation, printOrientation, onNudgeField]);
+
+  const handleToggleCompare = async () => {
+    if (compareSnapshotUrl) {
+      setCompareSnapshotUrl(null);
+      setDiffResult(null);
+      return;
+    }
+    // If the user already edited the label before clicking Comparar, immediately load the previous render
+    if (previousSnapshotUrl && previousSnapshotUrl !== currentRenderUrl) {
+      setCompareSnapshotUrl(previousSnapshotUrl);
+      setCompareSplitPct(50);
+      return;
+    }
+    const snap = currentRenderUrl ?? (await onCaptureSnapshot());
+    if (snap) {
+      setCompareSnapshotUrl(snap);
+      setCompareSplitPct(50);
+    }
+  };
+
+  const handleRefreshSnapshot = async () => {
+    const snap = currentRenderUrl ?? (await onCaptureSnapshot());
+    if (snap) {
+      setCompareSnapshotUrl(snap);
+    }
+  };
+
   const handleZoomIn = () => {
     setZoomMode('manual');
     setManualZoom((prev) => {
@@ -366,7 +660,15 @@ export function LabelPreview({
         const hit = hitTestFieldAt(xDots, yDots);
         if (hit) {
           setHoveredFieldId(hit.field.id);
+          setSelectedRef({
+            line: hit.field.sourceLine,
+            x: hit.field.x,
+            y: hit.field.y,
+            isTypeset: hit.field.isTypeset,
+          });
           onInspectFieldLine(hit.field.sourceLine);
+          // Move keyboard focus to the label preview so ↑↓←→ nudging works immediately
+          paperRef.current?.focus({ preventScroll: true });
         }
       }
       return;
@@ -527,13 +829,25 @@ export function LabelPreview({
             </div>
           )}
 
+          {/* Auto-size chip when ^PW / ^LL differs from current preview dimensions */}
+          {suggestedSize && (
+            <button
+              type="button"
+              onClick={onApplySuggestedSize}
+              title="Ajustar largura e altura da prévia automaticamente conforme ^PW e ^LL no ZPL"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono tabular-nums font-medium text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              Ajustar {suggestedSize.widthDots}×{suggestedSize.heightDots}
+            </button>
+          )}
+
           {/* Visual Inspector Toggle (single view) */}
           {!isListMode && (
             <button
               type="button"
               onClick={onToggleInspector}
               aria-pressed={inspectorEnabled}
-              title="Inspetor visual: clique em qualquer elemento da etiqueta para ir direto à linha no código ZPL"
+              title="Inspetor visual: clique em um elemento para ir à linha e use as setas ↑↓←→ para mover"
               className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                 inspectorEnabled
                   ? 'bg-blue-700 text-white'
@@ -542,6 +856,25 @@ export function LabelPreview({
             >
               <Crosshair className="w-3.5 h-3.5" />
               <span className="hidden xl:inline">Inspetor</span>
+            </button>
+          )}
+
+          {/* Before / After Visual Comparator Toggle (single view) */}
+          {!isListMode && (
+            <button
+              type="button"
+              onClick={handleToggleCompare}
+              disabled={!hasZplContent && !compareSnapshotUrl}
+              aria-pressed={Boolean(compareSnapshotUrl)}
+              title="Comparador visual Antes × Depois: salva a versão atual como referência para comparar alterações"
+              className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-40 ${
+                compareSnapshotUrl
+                  ? 'bg-emerald-700 text-white'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <GitCompare className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Comparar</span>
             </button>
           )}
 
@@ -684,6 +1017,97 @@ export function LabelPreview({
         </div>
       </div>
 
+      {/* Before / After Comparison Strip */}
+      {!isListMode && compareSnapshotUrl && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-emerald-50/80 dark:bg-emerald-950/30 border-b border-emerald-200 dark:border-emerald-900/60 text-xs">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="font-semibold text-emerald-900 dark:text-emerald-200 whitespace-nowrap">
+              Antes × Depois
+            </span>
+            <div className="inline-flex items-center p-0.5 bg-white/80 dark:bg-[#0D1117] border border-emerald-200 dark:border-emerald-800 rounded">
+              <button
+                type="button"
+                onClick={() => setCompareMode('curtain')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                  compareMode === 'curtain'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-emerald-900 dark:text-emerald-200'
+                }`}
+              >
+                Cortina
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompareMode('diff')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors ${
+                  compareMode === 'diff'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-emerald-900 dark:text-emerald-200'
+                }`}
+              >
+                Diferença
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompareMode('side')}
+                className={`px-2 py-0.5 text-[11px] font-medium rounded transition-colors whitespace-nowrap ${
+                  compareMode === 'side'
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-emerald-900 dark:text-emerald-200'
+                }`}
+              >
+                Lado a lado
+              </button>
+            </div>
+            {compareMode === 'curtain' && (
+              <label className="inline-flex items-center gap-2 text-[11px] font-mono tabular-nums text-emerald-900 dark:text-emerald-200">
+                <span>Divisão {compareSplitPct}%</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={compareSplitPct}
+                  onChange={(e) => setCompareSplitPct(Number(e.target.value))}
+                  className="w-28 accent-emerald-700"
+                />
+              </label>
+            )}
+            <span className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90 whitespace-nowrap">
+              {diffResult === null
+                ? 'Calculando diferenças...'
+                : diffResult.changedPixels === 0
+                  ? 'Sem diferenças ainda — edite o ZPL ou mova um campo'
+                  : compareMode === 'diff'
+                    ? `Alterado (${diffResult.changedPct}%) · vermelho = antes · verde = depois`
+                    : compareMode === 'side'
+                      ? `Alterado (${diffResult.changedPct}%) · lado a lado`
+                      : `Alterado (${diffResult.changedPct}%) · esquerda = antes · direita = depois`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefreshSnapshot}
+              title="Salva a etiqueta atual como nova referência 'Antes'"
+              className="px-2 py-1 text-[11px] font-medium text-emerald-900 dark:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900/50 rounded whitespace-nowrap"
+            >
+              Usar atual como "Antes"
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCompareSnapshotUrl(null);
+                setDiffResult(null);
+              }}
+              aria-label="Fechar comparador"
+              className="p-1 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200/60 dark:hover:bg-emerald-900/50 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Drafting Stage */}
       <div
         ref={stageRef}
@@ -691,8 +1115,8 @@ export function LabelPreview({
           isListMode ? 'items-start' : 'items-center'
         }`}
       >
-        {/* Keep single canvas mounted when in list mode so PNG export/ref stays valid */}
-        {isListMode && <canvas ref={canvasRef} className="hidden" />}
+        {/* Keep single canvas mounted when in list or side-by-side mode so PNG export/ref stays valid */}
+        {(isListMode || isSideBySide) && <canvas ref={canvasRef} className="hidden" />}
 
         {!hasZplContent ? (
           <div className="max-w-sm text-center p-8 bg-white dark:bg-[#161B22] border border-slate-200 dark:border-slate-800 rounded-xl shadow-sm my-auto">
@@ -826,6 +1250,88 @@ export function LabelPreview({
               );
             })}
           </div>
+        ) : isSideBySide && compareSnapshotUrl ? (
+          /* Side-by-Side Before × After Comparison View */
+          <div className="flex flex-col sm:flex-row items-center sm:items-start justify-center gap-6 my-auto select-none">
+            <div className="flex flex-col items-start gap-2">
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Antes
+              </span>
+              <div
+                className="relative bg-white rounded-[4px] overflow-hidden label-paper-shadow"
+                style={{ width: `${renderedPxW}px`, height: `${renderedPxH}px` }}
+              >
+                <img
+                  src={compareSnapshotUrl}
+                  alt="Versão anterior da etiqueta"
+                  className="block w-full h-full object-contain bg-white"
+                />
+                {showGrid && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0"
+                    style={{
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(37, 99, 235, 0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(37, 99, 235, 0.22) 1px, transparent 1px)',
+                      backgroundSize: `${gridStepPx}px ${gridStepPx}px`,
+                    }}
+                  />
+                )}
+                {showSafeMargin && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute border border-dashed border-red-500/80"
+                    style={{ inset: `${safeMarginPx}px` }}
+                  />
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col items-start gap-2">
+              <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                Depois (atual)
+              </span>
+              <div
+                className="relative bg-white rounded-[4px] overflow-hidden label-paper-shadow"
+                style={{ width: `${renderedPxW}px`, height: `${renderedPxH}px` }}
+              >
+                {currentRenderUrl ? (
+                  <img
+                    src={currentRenderUrl}
+                    alt="Versão atual da etiqueta"
+                    className="block w-full h-full object-contain bg-white"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center bg-white text-slate-400">
+                    <Loader2 className="w-5 h-5 animate-spin text-blue-700" />
+                  </div>
+                )}
+                {showGrid && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0"
+                    style={{
+                      backgroundImage:
+                        'linear-gradient(to right, rgba(37, 99, 235, 0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(37, 99, 235, 0.22) 1px, transparent 1px)',
+                      backgroundSize: `${gridStepPx}px ${gridStepPx}px`,
+                    }}
+                  />
+                )}
+                {showSafeMargin && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute border border-dashed border-red-500/80"
+                    style={{ inset: `${safeMarginPx}px` }}
+                  />
+                )}
+                {isLoading && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-white/80 backdrop-blur-[1px] z-30">
+                    <Loader2 className="w-6 h-6 animate-spin text-blue-700" />
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         ) : (
           /* Single Label Inspection View */
           <div className="relative inline-flex flex-col items-start select-none my-auto">
@@ -885,6 +1391,8 @@ export function LabelPreview({
 
               {/* Thermal Paper Label Container */}
               <div
+                ref={paperRef}
+                tabIndex={-1}
                 onMouseMove={(e) => handleMouseMoveLabel(e)}
                 onMouseLeave={() => {
                   setHoverCoords(null);
@@ -893,10 +1401,10 @@ export function LabelPreview({
                 onClick={handleClickLabel}
                 title={
                   inspectorEnabled
-                    ? 'Clique em qualquer campo destacado para ir à linha correspondente no ZPL'
+                    ? 'Clique em qualquer campo destacado para selecionar e mover com ↑↓←→'
                     : 'Clique em qualquer ponto da etiqueta para copiar ^FOx,y'
                 }
-                className={`relative bg-white rounded-[4px] overflow-hidden label-paper-shadow ${
+                className={`relative bg-white rounded-[4px] overflow-hidden label-paper-shadow outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                   inspectorEnabled ? 'cursor-pointer' : 'cursor-crosshair'
                 }`}
                 style={{
@@ -950,8 +1458,55 @@ export function LabelPreview({
                   </div>
                 )}
 
+                {/* Before / After Snapshot Overlay */}
+                {!isListMode && compareSnapshotUrl && (
+                  compareMode === 'curtain' ? (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
+                      style={{
+                        clipPath: `inset(0 ${100 - compareSplitPct}% 0 0)`,
+                      }}
+                    >
+                      <img
+                        src={compareSnapshotUrl}
+                        alt=""
+                        className="block w-full h-full object-contain bg-white"
+                      />
+                    </div>
+                  ) : diffResult ? (
+                    <img
+                      src={diffResult.url}
+                      alt=""
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 z-10 block w-full h-full object-contain bg-white"
+                    />
+                  ) : null
+                )}
+
+                {!isListMode && compareSnapshotUrl && compareMode === 'curtain' && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-0 bottom-0 z-20 w-[2px] bg-emerald-600 shadow-sm"
+                    style={{ left: `${compareSplitPct}%` }}
+                  >
+                    <span className="absolute top-1.5 -translate-x-full -ml-1 px-1 py-0.5 bg-emerald-700 text-white text-[9px] font-semibold rounded">
+                      Antes
+                    </span>
+                    <span className="absolute top-1.5 ml-1 px-1 py-0.5 bg-slate-800 text-white text-[9px] font-semibold rounded">
+                      Depois
+                    </span>
+                  </div>
+                )}
+
                 {/* Bidirectional Cursor Highlight + Visual Inspector Overlays (pure pointer-events-none; hit-testing runs geometrically on container) */}
                 {overlayFields.map(({ field, box, isHollowFrame }) => {
+                  const isSelected =
+                    inspectorEnabled &&
+                    selectedRef !== null &&
+                    selectedRef.line === field.sourceLine &&
+                    selectedRef.x === field.x &&
+                    selectedRef.y === field.y;
                   const isActiveFromEditor =
                     highlightedLine !== null &&
                     highlightedLine >= field.sourceLine &&
@@ -959,8 +1514,8 @@ export function LabelPreview({
                   const isHovered = inspectorEnabled && hoveredFieldId === field.id;
 
                   if (!inspectorEnabled && !isActiveFromEditor) return null;
-                  // Keep hollow outer frames unobtrusive until hovered or selected in the editor
-                  if (isHollowFrame && !isHovered && !isActiveFromEditor) return null;
+                  // Keep hollow outer frames unobtrusive until hovered, selected, or active in editor
+                  if (isHollowFrame && !isHovered && !isSelected && !isActiveFromEditor) return null;
 
                   const leftPct = (box.x / Math.max(1, displayWidthDots)) * 100;
                   const topPct = (box.y / Math.max(1, displayHeightDots)) * 100;
@@ -973,15 +1528,19 @@ export function LabelPreview({
                       key={field.id}
                       aria-hidden="true"
                       className={`pointer-events-none absolute transition-colors ${
-                        isHovered
+                        isSelected
                           ? isHollowFrame
-                            ? 'border-2 border-blue-600 bg-transparent z-20'
-                            : 'border-[1.5px] border-blue-600 bg-blue-600/15 z-20'
-                          : isActiveFromEditor
+                            ? 'border-2 border-emerald-600 bg-transparent z-20'
+                            : 'border-2 border-emerald-600 bg-emerald-500/15 z-20'
+                          : isHovered
                             ? isHollowFrame
-                              ? 'border-2 border-blue-600/85 bg-transparent z-10'
-                              : 'border-[1.5px] border-blue-600 bg-blue-500/10 z-10'
-                            : 'border border-blue-500/30 z-0'
+                              ? 'border-2 border-blue-600 bg-transparent z-20'
+                              : 'border-[1.5px] border-blue-600 bg-blue-600/15 z-20'
+                            : isActiveFromEditor
+                              ? isHollowFrame
+                                ? 'border-2 border-blue-600/85 bg-transparent z-10'
+                                : 'border-[1.5px] border-blue-600 bg-blue-500/10 z-10'
+                              : 'border border-blue-500/30 z-0'
                       }`}
                       style={{
                         left: `${leftPct}%`,
@@ -990,13 +1549,15 @@ export function LabelPreview({
                         height: `${heightPct}%`,
                       }}
                     >
-                      {(isHovered || (isActiveFromEditor && !hoveredFieldId)) && (
+                      {(isSelected || isHovered || (isActiveFromEditor && !hoveredFieldId && !selectedRef)) && (
                         <span
-                          className={`pointer-events-none absolute left-0 px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white bg-blue-700 rounded shadow-sm whitespace-nowrap ${
-                            tagInsideTop ? 'top-0.5' : '-top-5'
-                          }`}
+                          className={`pointer-events-none absolute left-0 px-1.5 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white rounded shadow-sm whitespace-nowrap ${
+                            isSelected ? 'bg-emerald-700' : 'bg-blue-700'
+                          } ${tagInsideTop ? 'top-0.5' : '-top-5'}`}
                         >
-                          L{field.sourceLine} · ^FO{field.x},{field.y}
+                          L{field.sourceLine} · {field.isTypeset ? '^FT' : '^FO'}
+                          {field.x},{field.y}
+                          {isSelected ? ' · ↑↓←→' : ''}
                         </span>
                       )}
                     </div>
@@ -1023,7 +1584,9 @@ export function LabelPreview({
       {/* Quiet Coordinate / Inspector Readout Footer */}
       <div className="flex items-center justify-between gap-4 px-4 py-1.5 bg-white dark:bg-[#161B22] border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
         <div className="font-mono tabular-nums truncate">
-          {copiedCoords ? (
+          {nudgeToast ? (
+            <span className="text-emerald-700 dark:text-emerald-400 font-medium">{nudgeToast}</span>
+          ) : copiedCoords ? (
             <span className="text-emerald-700 dark:text-emerald-400 font-medium">
               Coordenada copiada: {copiedCoords}
             </span>
@@ -1031,7 +1594,12 @@ export function LabelPreview({
             <span className="text-blue-700 dark:text-blue-400 font-medium">
               Inspetor · Linha {hoveredFieldObj.field.sourceLine} ·{' '}
               {getFieldKindLabel(hoveredFieldObj.field.kind)} · ^FO{hoveredFieldObj.field.x},
-              {hoveredFieldObj.field.y} (clique para ir ao código)
+              {hoveredFieldObj.field.y} (clique para selecionar e mover com ↑↓←→)
+            </span>
+          ) : selectedRef && inspectorEnabled ? (
+            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+              Selecionado: L{selectedRef.line} · {selectedRef.isTypeset ? '^FT' : '^FO'}
+              {selectedRef.x},{selectedRef.y} · use ↑↓←→ (Shift = 10 dots) ou Esc
             </span>
           ) : hoverCoords ? (
             <span>
@@ -1041,7 +1609,7 @@ export function LabelPreview({
             </span>
           ) : inspectorEnabled ? (
             <span>
-              Modo Inspetor ativo: clique em qualquer campo da etiqueta para selecionar sua linha no ZPL
+              Modo Inspetor ativo: clique em um campo para ir à linha e mover com ↑↓←→ (Shift = 10 dots)
             </span>
           ) : (
             <span>

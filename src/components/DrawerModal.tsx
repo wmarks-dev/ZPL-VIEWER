@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
   BookmarkPlus,
+  Check,
+  Download,
   ImagePlus,
+  Link2,
   Plus,
   Search,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { convertImageToZpl, type ImageToZplResult } from '../zpl/imageToZpl';
+import { parseDraftsBackup, serializeDraftsBackup } from '../zpl/share';
 import { ZPL_REFERENCE_ITEMS, ZPL_TEMPLATES } from '../zpl/templates';
 import type { SavedDraft, ZplTemplate } from '../zpl/types';
 
@@ -22,6 +27,8 @@ interface DrawerModalProps {
   onSaveDraft: (name: string) => void;
   onLoadDraft: (draft: SavedDraft) => void;
   onDeleteDraft: (id: string) => void;
+  onImportDrafts: (imported: SavedDraft[]) => void;
+  onShareDraft: (draft: SavedDraft) => Promise<boolean>;
 }
 
 export function DrawerModal({
@@ -33,10 +40,16 @@ export function DrawerModal({
   onSaveDraft,
   onLoadDraft,
   onDeleteDraft,
+  onImportDrafts,
+  onShareDraft,
 }: DrawerModalProps) {
   const [searchRef, setSearchRef] = useState('');
   const [draftName, setDraftName] = useState('');
   const [templateCategory, setTemplateCategory] = useState<string>('Todos');
+  const [backupFeedback, setBackupFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+  const [sharedDraftId, setSharedDraftId] = useState<string | null>(null);
 
   const templateCategories = ['Todos', ...Array.from(new Set(ZPL_TEMPLATES.map((t) => t.category)))];
   const filteredTemplates =
@@ -117,6 +130,61 @@ export function DrawerModal({
     if (!cleaned) return;
     onSaveDraft(cleaned);
     setDraftName('');
+    setBackupFeedback({ kind: 'ok', text: 'Rascunho salvo com ZPL, JSON e variáveis atuais.' });
+    setTimeout(() => setBackupFeedback(null), 2600);
+  };
+
+  const handleExportBackup = () => {
+    if (drafts.length === 0) return;
+    const json = serializeDraftsBackup(drafts);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.download = `zpl-studio-rascunhos-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBackupFeedback({ kind: 'ok', text: `Backup exportado com ${drafts.length} rascunhos.` });
+    setTimeout(() => setBackupFeedback(null), 2600);
+  };
+
+  const handleImportBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      setBackupFeedback({ kind: 'err', text: 'Arquivo muito grande (limite de 5 MB).' });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const imported = parseDraftsBackup(String(reader.result ?? ''));
+        onImportDrafts(imported);
+        setBackupFeedback({
+          kind: 'ok',
+          text: `${imported.length} ${imported.length === 1 ? 'rascunho importado' : 'rascunhos importados'} com sucesso.`,
+        });
+        setTimeout(() => setBackupFeedback(null), 3000);
+      } catch (err) {
+        setBackupFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Erro ao ler backup JSON.',
+        });
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleShareDraftClick = async (draft: SavedDraft) => {
+    const ok = await onShareDraft(draft);
+    if (ok) {
+      setSharedDraftId(draft.id);
+      setTimeout(() => setSharedDraftId((curr) => (curr === draft.id ? null : curr)), 1800);
+    }
   };
 
   return (
@@ -423,14 +491,14 @@ export function DrawerModal({
             <div className="space-y-5">
               <form onSubmit={handleDraftSubmit} className="space-y-2.5">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Salvar etiqueta atual como rascunho local
+                  Salvar etiqueta atual (ZPL + JSON + variáveis) como rascunho local
                 </label>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     value={draftName}
                     onChange={(e) => setDraftName(e.target.value)}
-                    placeholder="Ex: Etiqueta Correios 100x150"
+                    placeholder="Ex: Etiqueta LPN Manhattan Active"
                     className="flex-1 px-3 py-2 text-sm bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                   <button
@@ -444,6 +512,45 @@ export function DrawerModal({
                 </div>
               </form>
 
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Backup dos rascunhos
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExportBackup}
+                    disabled={drafts.length === 0}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Exportar JSON
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    Importar JSON
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={handleImportBackup}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {backupFeedback && (
+                <p
+                  className={`text-xs ${
+                    backupFeedback.kind === 'err'
+                      ? 'text-red-600 dark:text-red-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {backupFeedback.text}
+                </p>
+              )}
+
               <div className="border-t border-slate-200 dark:border-slate-800 pt-4">
                 <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-3">
                   Etiquetas salvas ({drafts.length})
@@ -454,42 +561,61 @@ export function DrawerModal({
                   </p>
                 ) : (
                   <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                    {drafts.map((d) => (
-                      <div
-                        key={d.id}
-                        className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                            {d.name}
+                    {drafts.map((d) => {
+                      const hasJson = Boolean(d.velocityJson && d.velocityJson.trim().length > 0);
+                      const varCount = d.variableValues ? Object.keys(d.variableValues).length : 0;
+                      return (
+                        <div
+                          key={d.id}
+                          className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                              {d.name}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                              {d.width} × {d.height} {d.unit} · {d.dpmm} dpmm
+                              {hasJson ? ' · JSON' : ''}
+                              {varCount > 0 ? ` · ${varCount} var.` : ''} ·{' '}
+                              {new Date(d.updatedAt).toLocaleDateString('pt-BR')}
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                            {d.width} × {d.height} {d.unit} · {d.dpmm} dpmm ·{' '}
-                            {new Date(d.updatedAt).toLocaleDateString('pt-BR')}
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onLoadDraft(d);
+                                onClose();
+                              }}
+                              className="px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap"
+                            >
+                              Abrir
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleShareDraftClick(d)}
+                              title="Copiar link compartilhável deste rascunho"
+                              aria-label={`Copiar link do rascunho ${d.name}`}
+                              className="p-1.5 text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded-md transition-colors"
+                            >
+                              {sharedDraftId === d.id ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <Link2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteDraft(d.id)}
+                              aria-label={`Excluir rascunho ${d.name}`}
+                              className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onLoadDraft(d);
-                              onClose();
-                            }}
-                            className="px-3 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-md transition-colors whitespace-nowrap"
-                          >
-                            Abrir
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteDraft(d.id)}
-                            aria-label={`Excluir rascunho ${d.name}`}
-                            className="p-1.5 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   Braces,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Code2,
   Copy,
   Eye,
@@ -14,7 +16,9 @@ import {
   FileUp,
   Info,
   Layers,
+  Link2,
   RotateCcw,
+  Search,
   Sparkles,
   Table2,
   Trash2,
@@ -25,11 +29,13 @@ import {
   buildExcelHeaderTsv,
   parseExcelToVariableRows,
 } from '../zpl/excelImport';
+import { findSearchMatches, renderHighlightedZpl } from '../zpl/syntaxHighlight';
 import type { WmsVariable, ZplWarning } from '../zpl/types';
 
 export interface LineJumpRequest {
   line: number;
   seq: number;
+  focus?: boolean;
 }
 
 interface ZplEditorProps {
@@ -74,6 +80,7 @@ interface ZplEditorProps {
   activeLine: number | null;
   jumpToLineRequest: LineJumpRequest | null;
   onCursorLineChange: (line: number | null) => void;
+  onShareLink: () => Promise<boolean>;
 }
 
 function getLineOffsetRange(text: string, targetLine: number): { start: number; end: number } {
@@ -134,11 +141,16 @@ export function ZplEditor({
   activeLine,
   jumpToLineRequest,
   onCursorLineChange,
+  onShareLink,
 }: ZplEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const highlightRef = useRef<HTMLPreElement | null>(null);
+  const activeLineLayerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [sharedLink, setSharedLink] = useState(false);
   const [copiedCompiledZpl, setCopiedCompiledZpl] = useState(false);
   const [showCompiledZpl, setShowCompiledZpl] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -148,6 +160,37 @@ export function ZplEditor({
   const [excelRawText, setExcelRawText] = useState('');
   const [copiedExcelHeader, setCopiedExcelHeader] = useState(false);
   const [excelToast, setExcelToast] = useState<string | null>(null);
+
+  // Inline Find & Replace state
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+
+  const searchMatches = useMemo(
+    () => (showSearch && searchQuery ? findSearchMatches(value, searchQuery, caseSensitive) : []),
+    [showSearch, searchQuery, value, caseSensitive]
+  );
+
+  // Clamp activeMatchIdx whenever matches change
+  useEffect(() => {
+    if (searchMatches.length === 0) {
+      setActiveMatchIdx(0);
+    } else if (activeMatchIdx >= searchMatches.length) {
+      setActiveMatchIdx(0);
+    }
+  }, [searchMatches.length, activeMatchIdx]);
+
+  // Syntax highlighting enabled cleanly up to 60 KB so giant ^GFA logos stay fast
+  const highlightEnabled = value.length <= 60_000;
+  const highlightedContent = useMemo(
+    () =>
+      highlightEnabled
+        ? renderHighlightedZpl(value, searchMatches, activeMatchIdx)
+        : null,
+    [highlightEnabled, value, searchMatches, activeMatchIdx]
+  );
 
   const excelPreview = useMemo(() => {
     if (!excelRawText.trim()) return null;
@@ -232,11 +275,13 @@ export function ZplEditor({
       const textarea = textareaRef.current;
       if (!textarea) return;
       const { start, end } = getLineOffsetRange(value, jumpToLineRequest.line);
-      textarea.focus();
+      if (jumpToLineRequest.focus !== false) {
+        textarea.focus();
+      }
       textarea.setSelectionRange(start, end);
 
-      // Compute approximate vertical scroll position using 13px * 1.65 = 21.45px line height
-      const lineHeightPx = 21.45;
+      // Compute exact vertical scroll position using fixed 22px integer line height
+      const lineHeightPx = 22;
       const targetY = Math.max(
         0,
         (jumpToLineRequest.line - 1) * lineHeightPx - textarea.clientHeight * 0.35
@@ -245,14 +290,106 @@ export function ZplEditor({
       if (gutterRef.current) {
         gutterRef.current.scrollTop = targetY;
       }
+      if (highlightRef.current) {
+        highlightRef.current.scrollTop = targetY;
+        highlightRef.current.scrollLeft = textarea.scrollLeft;
+      }
+      if (activeLineLayerRef.current) {
+        activeLineLayerRef.current.scrollTop = targetY;
+      }
       onCursorLineChange(jumpToLineRequest.line);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [jumpToLineRequest]);
 
+  // Global Ctrl+F / Cmd+F opens inline Find & Replace when on code tab
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (editorTab === 'code') {
+          e.preventDefault();
+          setShowSearch(true);
+          // Pre-fill selected text if any
+          const ta = textareaRef.current;
+          if (ta && ta.selectionStart !== ta.selectionEnd) {
+            const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+            if (sel && !sel.includes('\n') && sel.length <= 80) {
+              setSearchQuery(sel);
+            }
+          }
+          requestAnimationFrame(() => searchInputRef.current?.focus());
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [editorTab]);
+
+  const scrollToMatch = (idx: number) => {
+    const m = searchMatches[idx];
+    const ta = textareaRef.current;
+    if (!m || !ta) return;
+    const line = getLineFromOffset(value, m.start);
+    const lineHeightPx = 22;
+    const targetY = Math.max(0, (line - 1) * lineHeightPx - ta.clientHeight * 0.35);
+    ta.scrollTop = targetY;
+    if (gutterRef.current) gutterRef.current.scrollTop = targetY;
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = targetY;
+      highlightRef.current.scrollLeft = ta.scrollLeft;
+    }
+    if (activeLineLayerRef.current) {
+      activeLineLayerRef.current.scrollTop = targetY;
+    }
+    onCursorLineChange(line);
+  };
+
+  const handleNextMatch = () => {
+    if (searchMatches.length === 0) return;
+    const next = (activeMatchIdx + 1) % searchMatches.length;
+    setActiveMatchIdx(next);
+    scrollToMatch(next);
+  };
+
+  const handlePrevMatch = () => {
+    if (searchMatches.length === 0) return;
+    const prev = (activeMatchIdx - 1 + searchMatches.length) % searchMatches.length;
+    setActiveMatchIdx(prev);
+    scrollToMatch(prev);
+  };
+
+  const handleReplaceCurrent = () => {
+    const m = searchMatches[activeMatchIdx];
+    if (!m) return;
+    const nextText = value.slice(0, m.start) + replaceQuery + value.slice(m.end);
+    onChange(nextText);
+  };
+
+  const handleReplaceAll = () => {
+    if (!searchQuery || searchMatches.length === 0) return;
+    let out = '';
+    let cursor = 0;
+    for (const m of searchMatches) {
+      out += value.slice(cursor, m.start) + replaceQuery;
+      cursor = m.end;
+    }
+    out += value.slice(cursor);
+    onChange(out);
+    setActiveMatchIdx(0);
+  };
+
   const handleScroll = () => {
-    if (textareaRef.current && gutterRef.current) {
-      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
+    const ta = textareaRef.current;
+    if (!ta) return;
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = ta.scrollTop;
+    }
+    if (highlightRef.current) {
+      highlightRef.current.scrollTop = ta.scrollTop;
+      highlightRef.current.scrollLeft = ta.scrollLeft;
+    }
+    if (activeLineLayerRef.current) {
+      activeLineLayerRef.current.scrollTop = ta.scrollTop;
     }
   };
 
@@ -269,11 +406,18 @@ export function ZplEditor({
       const { start, end } = getLineOffsetRange(value, line);
       textarea.focus();
       textarea.setSelectionRange(start, end);
-      const lineHeightPx = 21.45;
+      const lineHeightPx = 22;
       const targetY = Math.max(0, (line - 1) * lineHeightPx - textarea.clientHeight * 0.35);
       textarea.scrollTop = targetY;
       if (gutterRef.current) {
         gutterRef.current.scrollTop = targetY;
+      }
+      if (highlightRef.current) {
+        highlightRef.current.scrollTop = targetY;
+        highlightRef.current.scrollLeft = textarea.scrollLeft;
+      }
+      if (activeLineLayerRef.current) {
+        activeLineLayerRef.current.scrollTop = targetY;
       }
       onCursorLineChange(line);
     });
@@ -291,6 +435,14 @@ export function ZplEditor({
         setCopied(true);
         setTimeout(() => setCopied(false), 1800);
       }
+    }
+  };
+
+  const handleShareClick = async () => {
+    const ok = await onShareLink();
+    if (ok) {
+      setSharedLink(true);
+      setTimeout(() => setSharedLink(false), 2000);
     }
   };
 
@@ -478,6 +630,39 @@ export function ZplEditor({
 
           <button
             type="button"
+            onClick={() => {
+              setEditorTab('code');
+              setShowSearch((prev) => !prev);
+              requestAnimationFrame(() => searchInputRef.current?.focus());
+            }}
+            title="Buscar e substituir no código (Ctrl+F)"
+            aria-pressed={showSearch}
+            className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
+              showSearch
+                ? 'bg-slate-200/90 dark:bg-slate-800 text-slate-900 dark:text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleShareClick}
+            disabled={!value.trim()}
+            title="Copiar link compartilhável com ZPL, JSON e dimensões"
+            className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-40 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+          >
+            {sharedLink ? (
+              <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Link2 className="w-3.5 h-3.5" />
+            )}
+            <span className="hidden 2xl:inline">{sharedLink ? 'Link copiado' : 'Link'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleCopy}
             title="Copiar código ZPL original"
             className="inline-flex items-center gap-1.5 px-2 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
@@ -501,21 +686,130 @@ export function ZplEditor({
         </div>
       </div>
 
+      {/* Inline Find & Replace Bar (Ctrl+F) */}
+      {editorTab === 'code' && showSearch && (
+        <div className="px-3 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-[#12171E] space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setActiveMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (e.shiftKey) handlePrevMatch();
+                  else handleNextMatch();
+                } else if (e.key === 'Escape') {
+                  setShowSearch(false);
+                  textareaRef.current?.focus();
+                }
+              }}
+              placeholder="Buscar no código..."
+              className="flex-1 min-w-0 h-7 px-2.5 text-xs font-mono bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 min-w-[3.2rem] text-center whitespace-nowrap">
+              {searchQuery
+                ? searchMatches.length > 0
+                  ? `${activeMatchIdx + 1}/${searchMatches.length}`
+                  : '0/0'
+                : '—'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCaseSensitive((v) => !v)}
+              aria-pressed={caseSensitive}
+              title="Diferenciar maiúsculas/minúsculas"
+              className={`h-7 px-2 text-[11px] font-mono font-semibold border rounded transition-colors whitespace-nowrap ${
+                caseSensitive
+                  ? 'bg-blue-700 text-white border-blue-700'
+                  : 'bg-white dark:bg-[#0D1117] text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              Aa
+            </button>
+            <button
+              type="button"
+              onClick={handlePrevMatch}
+              disabled={searchMatches.length === 0}
+              aria-label="Ocorrência anterior"
+              className="h-7 w-7 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-35 rounded"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleNextMatch}
+              disabled={searchMatches.length === 0}
+              aria-label="Próxima ocorrência"
+              className="h-7 w-7 inline-flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 disabled:opacity-35 rounded"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSearch(false);
+                textareaRef.current?.focus();
+              }}
+              aria-label="Fechar busca"
+              className="h-7 w-7 inline-flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-white rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={replaceQuery}
+              onChange={(e) => setReplaceQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  setShowSearch(false);
+                  textareaRef.current?.focus();
+                }
+              }}
+              placeholder="Substituir por..."
+              className="flex-1 min-w-0 h-7 px-2.5 text-xs font-mono bg-white dark:bg-[#0D1117] text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <button
+              type="button"
+              onClick={handleReplaceCurrent}
+              disabled={searchMatches.length === 0}
+              className="h-7 px-2.5 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 rounded whitespace-nowrap"
+            >
+              Subst.
+            </button>
+            <button
+              type="button"
+              onClick={handleReplaceAll}
+              disabled={searchMatches.length === 0}
+              className="h-7 px-2.5 text-[11px] font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-35 rounded whitespace-nowrap"
+            >
+              Tudo
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area: Code Editor OR WMS Variable Simulator */}
       {editorTab === 'code' ? (
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
           <div
             ref={gutterRef}
             aria-hidden="true"
-            className="select-none overflow-hidden py-4 pl-2 pr-2.5 text-right font-mono text-[12px] leading-[1.65] tabular-nums text-slate-400 dark:text-slate-600 bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
+            className="select-none overflow-hidden py-4 pl-2 pr-2.5 text-right font-mono text-[12px] leading-[22px] tabular-nums text-slate-400 dark:text-slate-600 bg-slate-50/60 dark:bg-[#12171E] border-r border-slate-200/80 dark:border-slate-800/80 min-w-[3rem]"
           >
             {lineNumbers.map((num) => (
               <div
                 key={num}
                 className={
                   activeLine === num
-                    ? 'text-blue-700 dark:text-blue-400 font-semibold'
-                    : undefined
+                    ? 'h-[22px] leading-[22px] text-blue-700 dark:text-blue-300 font-semibold bg-blue-100/85 dark:bg-blue-900/40 -ml-2 -mr-2.5 pl-2 pr-2.5 rounded-l-xs'
+                    : 'h-[22px] leading-[22px]'
                 }
               >
                 {num}
@@ -523,27 +817,65 @@ export function ZplEditor({
             ))}
           </div>
 
-          <textarea
-            ref={textareaRef}
-            value={value}
-            onChange={(e) => {
-              onChange(e.target.value);
-              syncCursorLine(e.target);
-            }}
-            onClick={(e) => syncCursorLine(e.currentTarget)}
-            onKeyUp={(e) => syncCursorLine(e.currentTarget)}
-            onSelect={(e) => syncCursorLine(e.currentTarget)}
-            onScroll={handleScroll}
-            onKeyDown={handleKeyDown}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            placeholder="Cole seu código ZPL aqui (ex: ^XA ^FO40,40 ^A0N,40,40 ^FDOlá Mundo^FS ^XZ) ou arraste um arquivo .zpl..."
-            className="studio-scroll flex-1 w-full h-full resize-none py-4 px-4 font-mono text-[13px] leading-[1.65] text-slate-800 dark:text-slate-100 bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto"
-          />
+          <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+            {/* Full-width active line highlight band (stays visible even when editor is unfocused during Inspector nudging) */}
+            {activeLine !== null && (
+              <div
+                ref={activeLineLayerRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 overflow-hidden"
+              >
+                <div
+                  className="relative"
+                  style={{ height: `${lineNumbers.length * 22 + 32}px` }}
+                >
+                  <div
+                    className="absolute left-0 right-0 bg-blue-100/75 dark:bg-blue-900/35 border-y border-blue-200/80 dark:border-blue-800/60"
+                    style={{
+                      top: `${16 + (activeLine - 1) * 22}px`,
+                      height: '22px',
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {highlightEnabled && (
+              <pre
+                ref={highlightRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 m-0 py-4 px-4 font-mono text-[13px] leading-[22px] text-slate-800 dark:text-slate-100 whitespace-pre overflow-hidden"
+              >
+                {highlightedContent}
+              </pre>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              value={value}
+              onChange={(e) => {
+                onChange(e.target.value);
+                syncCursorLine(e.target);
+              }}
+              onClick={(e) => syncCursorLine(e.currentTarget)}
+              onKeyUp={(e) => syncCursorLine(e.currentTarget)}
+              onSelect={(e) => syncCursorLine(e.currentTarget)}
+              onScroll={handleScroll}
+              onKeyDown={handleKeyDown}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              placeholder="Cole seu código ZPL aqui (ex: ^XA ^FO40,40 ^A0N,40,40 ^FDOlá Mundo^FS ^XZ) ou arraste um arquivo .zpl..."
+              className={`studio-scroll relative z-10 w-full h-full resize-none py-4 px-4 font-mono text-[13px] leading-[22px] bg-transparent placeholder:text-slate-400 dark:placeholder:text-slate-600 focus:outline-none whitespace-pre overflow-auto ${
+                highlightEnabled
+                  ? 'text-transparent caret-slate-900 dark:caret-slate-100 selection:bg-blue-600/20 dark:selection:bg-blue-400/25'
+                  : 'text-slate-800 dark:text-slate-100'
+              }`}
+            />
+          </div>
 
           {isDragging && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-blue-600/10 backdrop-blur-[1px]">
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-blue-600/10 backdrop-blur-[1px]">
               <div className="px-4 py-2.5 bg-white dark:bg-slate-900 border border-blue-600 rounded-lg text-sm font-medium text-blue-700 dark:text-blue-300 shadow-sm">
                 Solte o arquivo .zpl ou .txt para importar
               </div>

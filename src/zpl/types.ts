@@ -187,6 +187,9 @@ export interface SavedDraft {
   height: number;
   unit: Unit;
   dpmm: Dpmm;
+  variableValues?: Record<string, string>;
+  velocityJson?: string;
+  velocityEnabled?: boolean;
 }
 
 export function toInches(value: number, unit: Unit): number {

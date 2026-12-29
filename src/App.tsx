@@ -27,6 +27,12 @@ import {
   isVelocityTemplate,
   renderVelocityTemplate,
 } from './zpl/velocityEngine';
+import { nudgeFieldOriginOnLine } from './zpl/nudge';
+import {
+  buildShareUrl,
+  readSharePayloadFromHash,
+  type SharePayload,
+} from './zpl/share';
 import {
   fromInches,
   toDots,
@@ -168,6 +174,10 @@ export default function App() {
   const renderSeqRef = useRef<number>(0);
   const [zebrashPages, setZebrashPages] = useState<string[]>([]);
   const [localInitializing, setLocalInitializing] = useState<boolean>(true);
+  const zplRef = useRef<string>(zpl);
+  const lastCommittedRenderRef = useRef<string | null>(null);
+  const [currentRenderUrl, setCurrentRenderUrl] = useState<string | null>(null);
+  const [previousSnapshotUrl, setPreviousSnapshotUrl] = useState<string | null>(null);
 
   // Labelary API state
   const [labelaryImageUrl, setLabelaryImageUrl] = useState<string | null>(null);
@@ -177,6 +187,51 @@ export default function App() {
   const [labelaryLoading, setLabelaryLoading] = useState<boolean>(false);
   const [labelaryError, setLabelaryError] = useState<string | null>(null);
   const [renderTrigger, setRenderTrigger] = useState<number>(0);
+
+  // Keep zplRef aligned with latest state so rapid arrow-key nudges never drop updates
+  useEffect(() => {
+    zplRef.current = zpl;
+  }, [zpl]);
+
+  const commitRenderedSnapshot = useCallback((nextDataUrl: string | null) => {
+    if (!nextDataUrl) return;
+    if (lastCommittedRenderRef.current && lastCommittedRenderRef.current !== nextDataUrl) {
+      setPreviousSnapshotUrl(lastCommittedRenderRef.current);
+    }
+    lastCommittedRenderRef.current = nextDataUrl;
+    setCurrentRenderUrl(nextDataUrl);
+  }, []);
+
+  // Hydrate full label state when opened via a compressed #s=... share link
+  useEffect(() => {
+    const shared = readSharePayloadFromHash(window.location.hash);
+    if (!shared) return;
+    setZpl(shared.zpl);
+    setConfig((prev) => ({
+      ...prev,
+      width: shared.width,
+      height: shared.height,
+      unit: shared.unit,
+      dpmm: shared.dpmm,
+      labelIndex: 0,
+      rotation: 0,
+    }));
+    if (shared.velocityJson !== undefined) {
+      setVelocityJson(shared.velocityJson);
+    }
+    if (shared.velocityEnabled !== undefined) {
+      setVelocityEnabled(shared.velocityEnabled);
+    }
+    if (shared.variableValues) {
+      setVariableValues(shared.variableValues);
+      setVariablesEnabled(true);
+    }
+    try {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    } catch {
+      // Ignore history restrictions in sandboxed contexts
+    }
+  }, []);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -327,6 +382,22 @@ export default function App() {
 
   const fieldCount = activeParsedLabel?.fields.length ?? 0;
 
+  // Suggest auto-resizing preview when ZPL declares ^PW / ^LL differing significantly (> 8 dots)
+  const suggestedSize = useMemo(() => {
+    if (!activeParsedLabel) return null;
+    const pw = activeParsedLabel.printWidth;
+    const ll = activeParsedLabel.labelLength;
+    const validPw = typeof pw === 'number' && pw >= 40 && pw <= 4800 ? pw : null;
+    const validLl = typeof ll === 'number' && ll >= 40 && ll <= 7200 ? ll : null;
+    const widthDiff = validPw !== null && Math.abs(validPw - widthDots) > 8;
+    const heightDiff = validLl !== null && Math.abs(validLl - heightDots) > 8;
+    if (!widthDiff && !heightDiff) return null;
+    return {
+      widthDots: validPw ?? widthDots,
+      heightDots: validLl ?? heightDots,
+    };
+  }, [activeParsedLabel, widthDots, heightDots]);
+
   // Run live WMS validation: safe margin, edge overflow, field overlap, EAN/UPC/ITF/GS1-128 checks
   const validationWarnings = useMemo(() => {
     if (!activeParsedLabel) return [];
@@ -360,6 +431,11 @@ export default function App() {
           const safeIdx = Math.min(config.labelIndex, pages.length - 1);
           if (canvasRef.current) {
             await drawDataUrlToCanvas(canvasRef.current, pages[safeIdx], config.rotation);
+            try {
+              commitRenderedSnapshot(canvasRef.current.toDataURL('image/png'));
+            } catch {
+              // Ignore snapshot serialization issues
+            }
           }
           return;
         }
@@ -379,6 +455,11 @@ export default function App() {
         const safeIdx = Math.min(config.labelIndex, fallbackUrls.length - 1);
         if (canvasRef.current) {
           await drawDataUrlToCanvas(canvasRef.current, fallbackUrls[safeIdx], config.rotation);
+          try {
+            commitRenderedSnapshot(canvasRef.current.toDataURL('image/png'));
+          } catch {
+            // Ignore snapshot serialization issues
+          }
         }
       }
     }, 80);
@@ -398,6 +479,7 @@ export default function App() {
     heightDots,
     config.labelIndex,
     config.rotation,
+    commitRenderedSnapshot,
   ]);
 
   // Instant redraw on rotation, page switch, or viewMode switch when Zebrash pages are already cached
@@ -405,10 +487,55 @@ export default function App() {
     if (config.engine !== 'local') return;
     if (zebrashPages.length === 0 || !canvasRef.current) return;
     const safeIdx = Math.min(config.labelIndex, zebrashPages.length - 1);
-    drawDataUrlToCanvas(canvasRef.current, zebrashPages[safeIdx], config.rotation).catch(() => {
-      // Ignore transient image decode cancellations
-    });
-  }, [config.engine, config.labelIndex, config.rotation, config.viewMode, zebrashPages]);
+    drawDataUrlToCanvas(canvasRef.current, zebrashPages[safeIdx], config.rotation)
+      .then(() => {
+        if (canvasRef.current) {
+          try {
+            commitRenderedSnapshot(canvasRef.current.toDataURL('image/png'));
+          } catch {
+            // Ignore snapshot serialization issues
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore transient image decode cancellations
+      });
+  }, [
+    config.engine,
+    config.labelIndex,
+    config.rotation,
+    config.viewMode,
+    zebrashPages,
+    commitRenderedSnapshot,
+  ]);
+
+  // Track Labelary rendered PNGs as stable data URLs for Before/After comparison
+  useEffect(() => {
+    if (config.engine !== 'labelary' || !labelaryImageUrl) return;
+    let cancelled = false;
+    fetch(labelaryImageUrl)
+      .then((res) => res.blob())
+      .then(
+        (blob) =>
+          new Promise<string | null>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+          })
+      )
+      .then((dataUrl) => {
+        if (!cancelled && dataUrl) {
+          commitRenderedSnapshot(dataUrl);
+        }
+      })
+      .catch(() => {
+        // Ignore transient fetch errors on revoked blob URLs
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config.engine, labelaryImageUrl, commitRenderedSnapshot]);
 
   const revokeAllLabelaryUrls = useCallback(() => {
     for (const url of labelaryUrlsRef.current) {
@@ -700,7 +827,8 @@ export default function App() {
   };
 
   const handleInspectFieldLine = (line: number) => {
-    setJumpToLineRequest({ line, seq: ++jumpSeqRef.current });
+    // Do not steal keyboard focus away from the label preview so ↑↓←→ nudges immediately
+    setJumpToLineRequest({ line, seq: ++jumpSeqRef.current, focus: false });
     setMobileTab('editor');
   };
 
@@ -718,6 +846,38 @@ export default function App() {
     });
   };
 
+  const handleApplySuggestedSize = () => {
+    if (!suggestedSize) return;
+    const convertDots = (dots: number, unit: Unit, dpmm: Dpmm): number => {
+      const mm = dots / dpmm;
+      if (unit === 'mm') return Math.round(mm);
+      if (unit === 'cm') return Number((mm / 10).toFixed(1));
+      return Number((mm / 25.4).toFixed(2));
+    };
+    setConfig((prev) => ({
+      ...prev,
+      width: convertDots(suggestedSize.widthDots, prev.unit, prev.dpmm),
+      height: convertDots(suggestedSize.heightDots, prev.unit, prev.dpmm),
+    }));
+  };
+
+  const handleNudgeField = useCallback(
+    (
+      line: number,
+      oldX: number,
+      oldY: number,
+      dx: number,
+      dy: number
+    ): { nextX: number; nextY: number } | null => {
+      const res = nudgeFieldOriginOnLine(zplRef.current, line, oldX, oldY, dx, dy);
+      if (!res) return null;
+      zplRef.current = res.updated;
+      setZpl(res.updated);
+      return { nextX: res.nextX, nextY: res.nextY };
+    },
+    []
+  );
+
   const handleSaveDraft = (name: string) => {
     const newDraft: SavedDraft = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -728,6 +888,9 @@ export default function App() {
       height: config.height,
       unit: config.unit,
       dpmm: config.dpmm,
+      variableValues: { ...variableValues },
+      velocityJson,
+      velocityEnabled,
     };
     setDrafts((prev) => [newDraft, ...prev]);
   };
@@ -742,11 +905,66 @@ export default function App() {
       dpmm: draft.dpmm,
       labelIndex: 0,
     }));
+    if (draft.variableValues !== undefined) {
+      setVariableValues(draft.variableValues);
+      setVariablesEnabled(true);
+    }
+    if (draft.velocityJson !== undefined) {
+      setVelocityJson(draft.velocityJson);
+    }
+    if (draft.velocityEnabled !== undefined) {
+      setVelocityEnabled(draft.velocityEnabled);
+    }
   };
 
   const handleDeleteDraft = (id: string) => {
     setDrafts((prev) => prev.filter((d) => d.id !== id));
   };
+
+  const handleImportDrafts = (imported: SavedDraft[]) => {
+    setDrafts((prev) => {
+      const importedIds = new Set(imported.map((d) => d.id));
+      const kept = prev.filter((d) => !importedIds.has(d.id));
+      return [...imported, ...kept];
+    });
+  };
+
+  const copyShareUrl = async (payload: Omit<SharePayload, 'v'>): Promise<boolean> => {
+    try {
+      const url = buildShareUrl(payload);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  const handleShareCurrent = () =>
+    copyShareUrl({
+      zpl,
+      width: config.width,
+      height: config.height,
+      unit: config.unit,
+      dpmm: config.dpmm,
+      velocityJson,
+      velocityEnabled,
+      variableValues,
+    });
+
+  const handleShareDraft = (draft: SavedDraft) =>
+    copyShareUrl({
+      zpl: draft.zpl,
+      width: draft.width,
+      height: draft.height,
+      unit: draft.unit,
+      dpmm: draft.dpmm,
+      velocityJson: draft.velocityJson,
+      velocityEnabled: draft.velocityEnabled,
+      variableValues: draft.variableValues,
+    });
 
   const getExportPngBlob = useCallback(async (): Promise<Blob | null> => {
     if (config.engine === 'labelary' && labelaryImageUrl) {
@@ -757,6 +975,24 @@ export default function App() {
     if (!canvas) return null;
     return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   }, [config.engine, labelaryImageUrl]);
+
+  const handleCaptureSnapshot = useCallback(async (): Promise<string | null> => {
+    if (config.engine === 'local' && canvasRef.current) {
+      try {
+        return canvasRef.current.toDataURL('image/png');
+      } catch {
+        // Fallback to blob conversion below
+      }
+    }
+    const blob = await getExportPngBlob();
+    if (!blob) return null;
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  }, [config.engine, getExportPngBlob]);
 
   const getPagePngBlob = useCallback(
     async (pageIndex: number): Promise<Blob | null> => {
@@ -1301,6 +1537,7 @@ export default function App() {
             activeLine={editorCursorLine}
             jumpToLineRequest={jumpToLineRequest}
             onCursorLineChange={setEditorCursorLine}
+            onShareLink={handleShareCurrent}
           />
         </div>
 
@@ -1326,10 +1563,16 @@ export default function App() {
             inspectorEnabled={inspectorEnabled}
             onToggleInspector={() => setInspectorEnabled((v) => !v)}
             onInspectFieldLine={handleInspectFieldLine}
+            onNudgeField={handleNudgeField}
             showSafeMargin={showSafeMargin}
             safeMarginMm={safeMarginMm}
             onToggleSafeMargin={() => setShowSafeMargin((v) => !v)}
             onChangeSafeMarginMm={setSafeMarginMm}
+            suggestedSize={suggestedSize}
+            onApplySuggestedSize={handleApplySuggestedSize}
+            onCaptureSnapshot={handleCaptureSnapshot}
+            currentRenderUrl={currentRenderUrl}
+            previousSnapshotUrl={previousSnapshotUrl}
             onChangeLabelIndex={(idx) =>
               setConfig((prev) => ({ ...prev, labelIndex: idx }))
             }
@@ -1359,6 +1602,8 @@ export default function App() {
         onSaveDraft={handleSaveDraft}
         onLoadDraft={handleLoadDraft}
         onDeleteDraft={handleDeleteDraft}
+        onImportDrafts={handleImportDrafts}
+        onShareDraft={handleShareDraft}
       />
     </div>
   );
