@@ -56,6 +56,8 @@ import {
 import { nudgeFieldOriginOnLine } from './zpl/nudge';
 import {
   applyFieldTransform,
+  deleteFieldFromZpl,
+  type FieldDeleteTarget,
   type FieldTransformPatch,
   type TransformResult,
 } from './zpl/transform';
@@ -1122,6 +1124,19 @@ export default function App() {
     [pushUndoSnapshot]
   );
 
+  const handleDeleteField = useCallback(
+    (target: FieldDeleteTarget): boolean => {
+      const prev = zplRef.current;
+      const res = deleteFieldFromZpl(prev, target);
+      if (!res) return false;
+      pushUndoSnapshot(prev);
+      zplRef.current = res.updated;
+      setZpl(res.updated);
+      return true;
+    },
+    [pushUndoSnapshot]
+  );
+
   const handleUndoCanvasEdit = useCallback((): boolean => {
     const stack = undoStackRef.current;
     if (stack.length === 0) return false;
@@ -1824,6 +1839,7 @@ export default function App() {
             onInspectFieldLine={handleInspectFieldLine}
             onNudgeField={handleNudgeField}
             onTransformField={handleTransformField}
+            onDeleteField={handleDeleteField}
             onUndoCanvasEdit={handleUndoCanvasEdit}
             showSafeMargin={showSafeMargin}
             safeMarginMm={safeMarginMm}

@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   AlertCircle,
   AlertTriangle,
+  BookOpen,
   Braces,
   Check,
   ChevronDown,
@@ -29,6 +30,7 @@ import {
   buildExcelHeaderTsv,
   parseExcelToVariableRows,
 } from '../zpl/excelImport';
+import { inspectZplLineAtOffset } from '../zpl/commandHelp';
 import { findSearchMatches, renderHighlightedZpl } from '../zpl/syntaxHighlight';
 import type { WmsVariable, ZplWarning } from '../zpl/types';
 
@@ -168,6 +170,26 @@ export function ZplEditor({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
+  // Contextual ZPL command & parameter help state
+  const [cursorOffset, setCursorOffset] = useState<number | null>(null);
+  const [showCommandHelp, setShowCommandHelp] = useState<boolean>(true);
+  const [commandHelpExpanded, setCommandHelpExpanded] = useState<boolean>(false);
+  const [selectedCmdIndex, setSelectedCmdIndex] = useState<number | null>(null);
+
+  const lineInspection = useMemo(
+    () => (cursorOffset !== null ? inspectZplLineAtOffset(value, cursorOffset) : null),
+    [value, cursorOffset]
+  );
+
+  const activeInspectedCmd = useMemo(() => {
+    if (!lineInspection) return null;
+    const idx =
+      selectedCmdIndex !== null && selectedCmdIndex < lineInspection.commands.length
+        ? selectedCmdIndex
+        : lineInspection.activeIndex;
+    return lineInspection.commands[idx] ?? lineInspection.commands[0] ?? null;
+  }, [lineInspection, selectedCmdIndex]);
+
   const searchMatches = useMemo(
     () => (showSearch && searchQuery ? findSearchMatches(value, searchQuery, caseSensitive) : []),
     [showSearch, searchQuery, value, caseSensitive]
@@ -289,6 +311,8 @@ export function ZplEditor({
       );
       textarea.scrollTop = targetY;
       syncScrollLayers();
+      setCursorOffset(start);
+      setSelectedCmdIndex(null);
       onCursorLineChange(jumpToLineRequest.line);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -388,7 +412,10 @@ export function ZplEditor({
   };
 
   const syncCursorLine = (target: HTMLTextAreaElement) => {
-    const line = getLineFromOffset(target.value, target.selectionStart ?? 0);
+    const offset = target.selectionStart ?? 0;
+    const line = getLineFromOffset(target.value, offset);
+    setCursorOffset(offset);
+    setSelectedCmdIndex(null);
     onCursorLineChange(line);
   };
 
@@ -404,6 +431,8 @@ export function ZplEditor({
       const targetY = Math.max(0, (line - 1) * lineHeightPx - textarea.clientHeight * 0.35);
       textarea.scrollTop = targetY;
       syncScrollLayers();
+      setCursorOffset(start);
+      setSelectedCmdIndex(null);
       onCursorLineChange(line);
     });
   };
@@ -1333,6 +1362,177 @@ export function ZplEditor({
             <code className="font-mono text-slate-700 dark:text-slate-300">DocumentTranslator.getI18NValue</code> é resolvido automaticamente (opcional: adicione <code className="font-mono text-slate-700 dark:text-slate-300">"i18n"</code> no JSON).
           </div>
         </div>
+      )}
+
+      {/* Contextual ZPL Command & Parameter Reference Bar */}
+      {editorTab === 'code' && lineInspection && activeInspectedCmd && (
+        showCommandHelp ? (
+          <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-[#12171E] text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <BookOpen className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+                {lineInspection.commands.length > 1 ? (
+                  <div className="flex items-center gap-1 flex-wrap" role="tablist" aria-label="Comandos desta linha">
+                    {lineInspection.commands.map((cmd, idx) => {
+                      const active =
+                        (selectedCmdIndex !== null ? selectedCmdIndex : lineInspection.activeIndex) === idx;
+                      return (
+                        <button
+                          key={`${cmd.code}-${cmd.start}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setSelectedCmdIndex(idx)}
+                          className={`px-1.5 py-0.5 rounded font-mono text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'bg-blue-700 text-white'
+                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {cmd.code}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <code className="font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-400">
+                    {activeInspectedCmd.doc.code}
+                  </code>
+                )}
+
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                  ·
+                </span>
+
+                <span className="font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate">
+                  {activeInspectedCmd.doc.signature}
+                </span>
+
+                {!commandHelpExpanded && activeInspectedCmd.activeParamIndex >= 0 && (
+                  (() => {
+                    const p = activeInspectedCmd.params[activeInspectedCmd.activeParamIndex];
+                    if (!p) return null;
+                    return (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400 font-medium truncate max-w-[240px]">
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">·</span>
+                        <span className="font-mono">{p.name}</span>
+                        {p.value !== null && (
+                          <span className="font-mono opacity-80">={p.value}</span>
+                        )}
+                      </span>
+                    );
+                  })()
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCommandHelpExpanded((v) => !v)}
+                  className="text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:underline underline-offset-2 whitespace-nowrap"
+                >
+                  {commandHelpExpanded ? 'Recolher' : 'Ver parâmetros'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCommandHelp(false)}
+                  aria-label="Ocultar ajuda de comandos"
+                  title="Ocultar ajuda de comandos"
+                  className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {!commandHelpExpanded && (
+              <div className="px-4 pb-1.5 text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                {activeInspectedCmd.activeParamIndex >= 0 &&
+                activeInspectedCmd.params[activeInspectedCmd.activeParamIndex]
+                  ? `${activeInspectedCmd.params[activeInspectedCmd.activeParamIndex].name}: ${activeInspectedCmd.params[activeInspectedCmd.activeParamIndex].description}`
+                  : activeInspectedCmd.doc.summary}
+              </div>
+            )}
+
+            {commandHelpExpanded && (
+              <div className="px-4 pb-3 pt-2 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 max-h-56 overflow-y-auto studio-scroll">
+                <div>
+                  <div className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {activeInspectedCmd.doc.signature}
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-400">
+                    {activeInspectedCmd.doc.summary}
+                  </p>
+                </div>
+
+                {activeInspectedCmd.params.length > 0 && (
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      Parâmetros:
+                    </div>
+                    <ul className="space-y-1 pl-3.5 list-disc marker:text-slate-400 dark:marker:text-slate-600">
+                      {activeInspectedCmd.params.map((p) => (
+                        <li
+                          key={p.name}
+                          className={`text-[11px] leading-relaxed rounded px-1 -ml-1 ${
+                            p.active
+                              ? 'bg-blue-100/80 dark:bg-blue-900/35 text-slate-900 dark:text-slate-100'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <strong className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            {p.name}
+                          </strong>
+                          {p.value !== null && (
+                            <span className="ml-1.5 font-mono text-[10px] text-blue-700 dark:text-blue-400">
+                              [atual: {p.value}]
+                            </span>
+                          )}
+                          <span className="text-slate-600 dark:text-slate-400">
+                            : {p.description}
+                          </span>
+                          {p.defaultValue && (
+                            <span className="text-slate-500 dark:text-slate-500">
+                              {' '}Padrão: {p.defaultValue}.
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="pt-1 space-y-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                  <div>
+                    Exemplo (uso comum):{' '}
+                    <code className="font-mono italic text-slate-800 dark:text-slate-200">
+                      {activeInspectedCmd.doc.commonExample}
+                    </code>
+                  </div>
+                  {activeInspectedCmd.doc.fullExample && (
+                    <div>
+                      Exemplo (uso completo):{' '}
+                      <code className="font-mono italic text-slate-800 dark:text-slate-200">
+                        {activeInspectedCmd.doc.fullExample}
+                      </code>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="flex justify-end px-4 py-1 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#12171E]">
+            <button
+              type="button"
+              onClick={() => setShowCommandHelp(true)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-blue-700 dark:text-slate-400 dark:hover:text-blue-400"
+            >
+              <BookOpen className="w-3 h-3" />
+              Mostrar ajuda do comando ({activeInspectedCmd.doc.code})
+            </button>
+          </div>
+        )
       )}
 
       {/* Active Apache Velocity Notice Strip when in Code view */}

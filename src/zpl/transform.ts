@@ -338,3 +338,95 @@ export function applyFieldTransform(
     summary: summaryParts.join(' · '),
   };
 }
+
+export interface FieldDeleteTarget {
+  sourceLine: number;
+  endLine: number;
+  oldX: number;
+  oldY: number;
+}
+
+/**
+ * Safely deletes a ZPL field across its sourceLine..endLine range.
+ * - Standalone single-line or multi-line fields remove their lines cleanly.
+ * - Inline fields sharing a line with ^XA, ^XZ, or sibling fields only remove the matched ^FO/^FT...^FS slice.
+ * - Returns null when the origin cannot be uniquely matched (e.g., dynamic Velocity coordinate).
+ */
+export function deleteFieldFromZpl(
+  source: string,
+  target: FieldDeleteTarget
+): { updated: string; summary: string } | null {
+  const lines = source.split('\n');
+  const startIdx = Math.max(0, target.sourceLine - 1);
+  const endIdx = Math.min(lines.length - 1, Math.max(startIdx, target.endLine - 1));
+  if (startIdx >= lines.length) return null;
+
+  const block = lines.slice(startIdx, endIdx + 1).join('\n');
+
+  const originRegex = /\^(?:FO|FT)\s*(-?\d+)\s*,\s*(-?\d+)/gi;
+  const matches: { start: number; end: number; x: number; y: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = originRegex.exec(block)) !== null) {
+    matches.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      x: parseInt(m[1], 10),
+      y: parseInt(m[2], 10),
+    });
+  }
+
+  const chosen =
+    matches.find((c) => c.x === target.oldX && c.y === target.oldY) ??
+    (matches.length === 1 ? matches[0] : null);
+
+  if (!chosen) return null;
+
+  const hasStructural = /\^(?:XA|XZ)\b/i.test(block);
+  const hasMultipleOrigins = matches.length > 1;
+  const hasPrefixBeforeField = /\S/.test(block.slice(0, chosen.start));
+
+  // Case 1: Block owns the full line(s) with no ^XA/^XZ, sibling fields, or leading commands
+  if (!hasStructural && !hasMultipleOrigins && !hasPrefixBeforeField) {
+    const afterStart = block.slice(chosen.start);
+    const fsMatch = /\^FS/i.exec(afterStart);
+    const trailingAfterFs = fsMatch ? afterStart.slice(fsMatch.index + fsMatch[0].length) : '';
+    const hasTrailingContent = /\S/.test(trailingAfterFs);
+
+    if (!hasTrailingContent) {
+      const updatedLines = [...lines];
+      updatedLines.splice(startIdx, endIdx - startIdx + 1);
+      return {
+        updated: updatedLines.join('\n'),
+        summary: `L${target.sourceLine} removido`,
+      };
+    }
+  }
+
+  // Case 2: Inline field sharing a line with ^XA, ^XZ, or another field — remove ^FO/^FT...^FS slice only
+  const rest = block.slice(chosen.start);
+  let sliceEnd = block.length;
+  const fsInRest = /\^FS/i.exec(rest);
+  if (fsInRest) {
+    sliceEnd = chosen.start + fsInRest.index + fsInRest[0].length;
+  } else {
+    // No closing ^FS: stop before the next ^FO/^FT/^XZ
+    const nextCmd = /\^(?:FO|FT|XZ)/i.exec(rest.slice(chosen.end - chosen.start));
+    if (nextCmd) {
+      sliceEnd = chosen.end + nextCmd.index;
+    }
+  }
+
+  const updatedBlock = block.slice(0, chosen.start) + block.slice(sliceEnd);
+  const updatedLines = [...lines];
+  if (updatedBlock.trim().length === 0) {
+    updatedLines.splice(startIdx, endIdx - startIdx + 1);
+  } else {
+    updatedLines.splice(startIdx, endIdx - startIdx + 1, ...updatedBlock.split('\n'));
+  }
+
+  return {
+    updated: updatedLines.join('\n'),
+    summary: `L${target.sourceLine} removido`,
+  };
+}
+

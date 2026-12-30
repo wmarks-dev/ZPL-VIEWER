@@ -33,7 +33,11 @@ import {
   type ZplField,
 } from '../zpl/types';
 import { drawDataUrlToCanvas } from '../zpl/zebrashEngine';
-import type { FieldTransformPatch, TransformResult } from '../zpl/transform';
+import type {
+  FieldDeleteTarget,
+  FieldTransformPatch,
+  TransformResult,
+} from '../zpl/transform';
 
 type TransformHandle = 'move' | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
@@ -280,6 +284,7 @@ interface LabelPreviewProps {
     dy: number
   ) => { nextX: number; nextY: number } | null;
   onTransformField: (patch: FieldTransformPatch) => TransformResult | null;
+  onDeleteField: (target: FieldDeleteTarget) => boolean;
   onUndoCanvasEdit: () => boolean;
   showSafeMargin: boolean;
   safeMarginMm: number;
@@ -500,6 +505,7 @@ export function LabelPreview({
   onInspectFieldLine,
   onNudgeField,
   onTransformField,
+  onDeleteField,
   onUndoCanvasEdit,
   showSafeMargin,
   safeMarginMm,
@@ -817,9 +823,9 @@ export function LabelPreview({
     };
   }, [dragState, activeScale, config.rotation, printOrientation, onTransformField]);
 
-  // Arrow-key nudging + Ctrl+Z undo for the currently selected Inspector field (when edit mode is active)
+  // Arrow-key nudging, Delete removal, and Ctrl+Z undo when Inspector edit mode is active
   useEffect(() => {
-    if (!inspectorEnabled || !inspectorEditEnabled || !selectedRef || isListMode) return;
+    if (!inspectorEnabled || !inspectorEditEnabled || isListMode) return;
     const totalRot = (config.rotation + (printOrientation === 'I' ? 180 : 0)) % 360;
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -842,8 +848,36 @@ export function LabelPreview({
         return;
       }
 
+      if (!selectedRef) return;
+
       if (e.key === 'Escape') {
         setSelectedRef(null);
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        const match = fields.find(
+          (f) =>
+            f.sourceLine === selectedRef.line &&
+            f.x === selectedRef.x &&
+            f.y === selectedRef.y
+        );
+        const removed = onDeleteField({
+          sourceLine: match ? match.sourceLine : selectedRef.line,
+          endLine: match ? match.endLine : selectedRef.line,
+          oldX: selectedRef.x,
+          oldY: selectedRef.y,
+        });
+        if (removed) {
+          setSelectedRef(null);
+          showToast(`Campo L${selectedRef.line} apagado · Ctrl+Z desfaz`, 2200);
+        } else {
+          showToast(
+            `Não foi possível apagar automaticamente a linha ${selectedRef.line} (edite manualmente no ZPL)`,
+            2200
+          );
+        }
         return;
       }
 
@@ -883,10 +917,12 @@ export function LabelPreview({
     inspectorEnabled,
     inspectorEditEnabled,
     selectedRef,
+    fields,
     isListMode,
     config.rotation,
     printOrientation,
     onNudgeField,
+    onDeleteField,
     onUndoCanvasEdit,
   ]);
 
@@ -2092,7 +2128,7 @@ export function LabelPreview({
               Selecionado: L{selectedRef.line} · {selectedRef.isTypeset ? '^FT' : '^FO'}
               {selectedRef.x},{selectedRef.y}
               {inspectorEditEnabled
-                ? ' · arraste, use alças ou ↑↓←→ (Shift = 10 dots) · Ctrl+Z desfaz'
+                ? ' · arraste, alças, ↑↓←→ (Shift = 10) ou Delete · Ctrl+Z desfaz'
                 : ' · modo só linha'}
             </span>
           ) : hoverCoords ? (
