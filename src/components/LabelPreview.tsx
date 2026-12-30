@@ -215,16 +215,17 @@ function buildTransformPatch(
     if (is2D) {
       const ratio = Math.abs(scaleX - 1) >= Math.abs(scaleY - 1) ? scaleX : scaleY;
       const curMag =
-        bcType === 'datamatrix'
-          ? field.barcode.height || 5
-          : field.barcode.magnification ?? 4;
+        field.barcode.magnification ??
+        (bcType === 'datamatrix' ? field.barcode.moduleWidth || 4 : 4);
       const maxMag = bcType === 'datamatrix' ? 20 : 10;
+      const nextMag = Math.max(1, Math.min(maxMag, Math.round(curMag * ratio)));
+      if (nextMag === curMag) return null;
       return {
         ...base,
         barcodeType: bcType,
         newX: hasL ? Math.max(0, Math.round(field.x + dLeft)) : undefined,
         newY: hasT ? Math.max(0, Math.round(field.y + dTop)) : undefined,
-        newMagnification: Math.max(1, Math.min(maxMag, Math.round(curMag * ratio))),
+        newMagnification: nextMag,
       };
     }
 
