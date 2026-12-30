@@ -1,26 +1,77 @@
 import React, { useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
 import {
   BookmarkPlus,
   Check,
   Download,
   ImagePlus,
   Link2,
+  Pencil,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
+  Share2,
+  Shield,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { convertImageToZpl, type ImageToZplResult } from '../zpl/imageToZpl';
 import { parseDraftsBackup, serializeDraftsBackup } from '../zpl/share';
-import { ZPL_REFERENCE_ITEMS, ZPL_TEMPLATES } from '../zpl/templates';
-import type { SavedDraft, ZplTemplate } from '../zpl/types';
+import type { AdminUserRecord } from '../zpl/catalogService';
+import type { ZplReferenceItem } from '../zpl/templates';
+import type { Dpmm, LabelConfig, SavedDraft, Unit, ZplTemplate } from '../zpl/types';
+import { AdminAccessPanel, ReferenceForm, TemplateForm } from './CatalogAdminForms';
 
 export type DrawerMode = 'templates' | 'image' | 'reference' | 'drafts' | null;
 
 interface DrawerModalProps {
   mode: DrawerMode;
   onClose: () => void;
+  currentZpl: string;
+  currentConfig: LabelConfig;
+  templates: ZplTemplate[];
+  archivedTemplates: ZplTemplate[];
+  references: ZplReferenceItem[];
+  archivedReferences: ZplReferenceItem[];
+  catalogLoading: boolean;
+  onRefreshCatalog: () => Promise<void>;
+  // Auth / Admin state
+  authUser: User | null;
+  authReady: boolean;
+  authLoading: boolean;
+  isAdmin: boolean;
+  admins: AdminUserRecord[];
+  onSignInAdmin: () => Promise<void>;
+  onSignOutAdmin: () => Promise<void>;
+  onAddAdmin: (uid: string, label: string) => Promise<void>;
+  onRemoveAdmin: (uid: string) => Promise<void>;
+  // Catalog CRUD
+  onSaveTemplate: (data: {
+    id?: string;
+    name: string;
+    category: string;
+    description: string;
+    width: number;
+    height: number;
+    unit: Unit;
+    dpmm: Dpmm;
+    zpl: string;
+  }) => Promise<void>;
+  onRemoveTemplate: (tpl: ZplTemplate) => Promise<void>;
+  onRestoreTemplate: (id: string) => Promise<void>;
+  onSaveReference: (data: {
+    id?: string;
+    command: string;
+    title: string;
+    syntax: string;
+    description: string;
+    snippet: string;
+  }) => Promise<void>;
+  onRemoveReference: (item: ZplReferenceItem) => Promise<void>;
+  onRestoreReference: (id: string) => Promise<void>;
+  // Existing actions
   onSelectTemplate: (template: ZplTemplate) => void;
   onInsertSnippet: (snippet: string) => void;
   drafts: SavedDraft[];
@@ -34,6 +85,29 @@ interface DrawerModalProps {
 export function DrawerModal({
   mode,
   onClose,
+  currentZpl,
+  currentConfig,
+  templates,
+  archivedTemplates,
+  references,
+  archivedReferences,
+  catalogLoading,
+  onRefreshCatalog,
+  authUser,
+  authReady,
+  authLoading,
+  isAdmin,
+  admins,
+  onSignInAdmin,
+  onSignOutAdmin,
+  onAddAdmin,
+  onRemoveAdmin,
+  onSaveTemplate,
+  onRemoveTemplate,
+  onRestoreTemplate,
+  onSaveReference,
+  onRemoveReference,
+  onRestoreReference,
   onSelectTemplate,
   onInsertSnippet,
   drafts,
@@ -44,18 +118,41 @@ export function DrawerModal({
   onShareDraft,
 }: DrawerModalProps) {
   const [searchRef, setSearchRef] = useState('');
+  const [searchTpl, setSearchTpl] = useState('');
   const [draftName, setDraftName] = useState('');
   const [templateCategory, setTemplateCategory] = useState<string>('Todos');
   const [backupFeedback, setBackupFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null
   );
   const [sharedDraftId, setSharedDraftId] = useState<string | null>(null);
+  const [showAdminPanel, setShowAdminPanel] = useState(false);
+  const [catalogFeedback, setCatalogFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null
+  );
+  const [savingCatalog, setSavingCatalog] = useState(false);
+  const [editingTemplate, setEditingTemplate] = useState<ZplTemplate | 'new' | null>(null);
+  const [editingReference, setEditingReference] = useState<ZplReferenceItem | 'new' | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
 
-  const templateCategories = ['Todos', ...Array.from(new Set(ZPL_TEMPLATES.map((t) => t.category)))];
-  const filteredTemplates =
-    templateCategory === 'Todos'
-      ? ZPL_TEMPLATES
-      : ZPL_TEMPLATES.filter((t) => t.category === templateCategory);
+  const templateCategories = ['Todos', ...Array.from(new Set(templates.map((t) => t.category)))];
+  const filteredTemplates = templates.filter((t) => {
+    const matchCat = templateCategory === 'Todos' || t.category === templateCategory;
+    if (!matchCat) return false;
+    const q = searchTpl.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      t.name.toLowerCase().includes(q) ||
+      t.category.toLowerCase().includes(q) ||
+      t.description.toLowerCase().includes(q)
+    );
+  });
+
+  const flashCatalog = (kind: 'ok' | 'err', text: string) => {
+    setCatalogFeedback({ kind, text });
+    window.setTimeout(() => {
+      setCatalogFeedback((curr) => (curr?.text === text ? null : curr));
+    }, 3000);
+  };
 
   // Image-to-ZPL state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -114,15 +211,108 @@ export function DrawerModal({
     drafts: 'Rascunhos salvos neste navegador',
   };
 
-  const filteredRef = ZPL_REFERENCE_ITEMS.filter((item) => {
+  const filteredRef = references.filter((item) => {
     const q = searchRef.trim().toLowerCase();
     if (!q) return true;
     return (
       item.command.toLowerCase().includes(q) ||
       item.title.toLowerCase().includes(q) ||
+      item.syntax.toLowerCase().includes(q) ||
       item.description.toLowerCase().includes(q)
     );
   });
+
+  const handleSaveTemplateSubmit = async (data: Parameters<DrawerModalProps['onSaveTemplate']>[0]) => {
+    setSavingCatalog(true);
+    try {
+      await onSaveTemplate(data);
+      setEditingTemplate(null);
+      flashCatalog('ok', 'Modelo salvo e compartilhado com o time.');
+    } catch (err) {
+      flashCatalog('err', err instanceof Error ? err.message : 'Erro ao salvar modelo.');
+      throw err;
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleConfirmDeleteTemplate = async (tpl: ZplTemplate) => {
+    setSavingCatalog(true);
+    try {
+      await onRemoveTemplate(tpl);
+      setPendingDeleteId(null);
+      flashCatalog(
+        'ok',
+        tpl.source === 'cloud'
+          ? 'Modelo removido do catálogo.'
+          : 'Modelo padrão ocultado para o time.'
+      );
+    } catch (err) {
+      flashCatalog('err', err instanceof Error ? err.message : 'Erro ao remover modelo.');
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleSaveReferenceSubmit = async (data: Parameters<DrawerModalProps['onSaveReference']>[0]) => {
+    setSavingCatalog(true);
+    try {
+      await onSaveReference(data);
+      setEditingReference(null);
+      flashCatalog('ok', 'Referência salva e compartilhada com o time.');
+    } catch (err) {
+      flashCatalog('err', err instanceof Error ? err.message : 'Erro ao salvar referência.');
+      throw err;
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handleConfirmDeleteReference = async (item: ZplReferenceItem) => {
+    setSavingCatalog(true);
+    try {
+      await onRemoveReference(item);
+      setPendingDeleteId(null);
+      flashCatalog(
+        'ok',
+        item.source === 'cloud'
+          ? 'Referência removida do catálogo.'
+          : 'Referência padrão ocultada para o time.'
+      );
+    } catch (err) {
+      flashCatalog('err', err instanceof Error ? err.message : 'Erro ao remover referência.');
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
+
+  const handlePromoteDraft = async (draft: SavedDraft) => {
+    setSavingCatalog(true);
+    try {
+      await onSaveTemplate({
+        name: draft.name,
+        category: 'Time',
+        description: `Promovido dos rascunhos em ${new Date().toLocaleDateString('pt-BR')}.`,
+        width: draft.width,
+        height: draft.height,
+        unit: draft.unit,
+        dpmm: draft.dpmm,
+        zpl: draft.zpl,
+      });
+      setBackupFeedback({
+        kind: 'ok',
+        text: `"${draft.name}" publicado em Modelos do time.`,
+      });
+      setTimeout(() => setBackupFeedback(null), 3000);
+    } catch (err) {
+      setBackupFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao publicar modelo.',
+      });
+    } finally {
+      setSavingCatalog(false);
+    }
+  };
 
   const handleDraftSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -199,27 +389,122 @@ export function DrawerModal({
     >
       <div className="relative flex flex-col w-full max-w-lg h-full bg-white dark:bg-[#161B22] border-l border-slate-200 dark:border-slate-800 shadow-2xl">
         {/* Drawer Header */}
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+        <div className="flex items-center justify-between gap-3 px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
             {titles[mode]}
           </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar painel"
-            className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {(mode === 'templates' || mode === 'reference' || mode === 'drafts') && (
+              <>
+                {(mode === 'templates' || mode === 'reference') && (
+                  <button
+                    type="button"
+                    onClick={() => void onRefreshCatalog()}
+                    disabled={catalogLoading}
+                    title="Atualizar catálogo da nuvem"
+                    aria-label="Atualizar catálogo da nuvem"
+                    className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${catalogLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowAdminPanel((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                    isAdmin
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                      : showAdminPanel
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                        : 'bg-white dark:bg-[#0D1117] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  {isAdmin ? 'Admin ativo' : 'Admin'}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar painel"
+              className="p-2 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Drawer Body */}
         <div className="flex-1 overflow-y-auto studio-scroll p-6">
+          {(mode === 'templates' || mode === 'reference' || mode === 'drafts') && showAdminPanel && (
+            <div className="mb-4">
+              <AdminAccessPanel
+                user={authUser}
+                authReady={authReady}
+                isAdmin={isAdmin}
+                authLoading={authLoading}
+                admins={admins}
+                onSignIn={onSignInAdmin}
+                onSignOut={onSignOutAdmin}
+                onAddAdmin={onAddAdmin}
+                onRemoveAdmin={onRemoveAdmin}
+              />
+            </div>
+          )}
+
+          {(mode === 'templates' || mode === 'reference') && catalogFeedback && (
+            <div
+              className={`mb-4 px-3 py-2 text-xs rounded-md border ${
+                catalogFeedback.kind === 'err'
+                  ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
+                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-300'
+              }`}
+            >
+              {catalogFeedback.text}
+            </div>
+          )}
+
           {mode === 'templates' && (
             <div className="space-y-4">
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                Selecione um modelo para carregar o código ZPL e ajustar automaticamente o tamanho da etiqueta.
-              </p>
+              <div className="flex items-start justify-between gap-3">
+                <p className="text-sm text-slate-600 dark:text-slate-400">
+                  Selecione um modelo compartilhado pelo time para carregar o ZPL e ajustar o tamanho da etiqueta.
+                </p>
+                {isAdmin && editingTemplate === null && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingTemplate('new')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Novo modelo
+                  </button>
+                )}
+              </div>
+
+              {isAdmin && editingTemplate !== null && (
+                <TemplateForm
+                  initial={editingTemplate === 'new' ? null : editingTemplate}
+                  currentZpl={currentZpl}
+                  currentConfig={currentConfig}
+                  categories={templateCategories}
+                  saving={savingCatalog}
+                  onCancel={() => setEditingTemplate(null)}
+                  onSubmit={handleSaveTemplateSubmit}
+                />
+              )}
+
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchTpl}
+                  onChange={(e) => setSearchTpl(e.target.value)}
+                  placeholder="Filtrar modelo (ex: GS1, picking, LPN)..."
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
 
               {/* Category Filter Bar */}
               <div
@@ -249,45 +534,133 @@ export function DrawerModal({
               </div>
 
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                {filteredTemplates.map((tpl) => (
-                  <div
-                    key={tpl.id}
-                    className="p-4 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <div className="flex items-start justify-between gap-4">
-                      <div className="min-w-0">
-                        <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                          <span className="font-medium text-blue-700 dark:text-blue-400">
-                            {tpl.category}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {tpl.width} × {tpl.height} {tpl.unit}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{tpl.dpmm} dpmm</span>
+                {filteredTemplates.map((tpl) => {
+                  const confirming = pendingDeleteId === tpl.id;
+                  return (
+                    <div
+                      key={tpl.id}
+                      className="p-4 bg-white dark:bg-[#161B22] hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-blue-700 dark:text-blue-400">
+                              {tpl.category}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {tpl.width} × {tpl.height} {tpl.unit}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{tpl.dpmm} dpmm</span>
+                            {(tpl.source === 'cloud' || tpl.source === 'override') && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                                  {tpl.source === 'override' ? 'Time (editado)' : 'Time'}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <h3 className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {tpl.name}
+                          </h3>
+                          <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                            {tpl.description}
+                          </p>
                         </div>
-                        <h3 className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {tpl.name}
-                        </h3>
-                        <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                          {tpl.description}
-                        </p>
+                        <div className="flex flex-col items-end gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectTemplate(tpl);
+                              onClose();
+                            }}
+                            className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                          >
+                            Carregar
+                          </button>
+                          {isAdmin && (
+                            <div className="flex items-center gap-1">
+                              {confirming ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={savingCatalog}
+                                    onClick={() => void handleConfirmDeleteTemplate(tpl)}
+                                    className="px-2 py-0.5 text-[11px] font-medium text-white bg-red-600 hover:bg-red-700 rounded"
+                                  >
+                                    Confirmar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDeleteId(null)}
+                                    className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                                  >
+                                    Não
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTemplate(tpl)}
+                                    aria-label={`Editar modelo ${tpl.name}`}
+                                    className="p-1 text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded transition-colors"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDeleteId(tpl.id)}
+                                    aria-label={`Excluir modelo ${tpl.name}`}
+                                    className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectTemplate(tpl);
-                          onClose();
-                        }}
-                        className="px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                      >
-                        Carregar
-                      </button>
                     </div>
+                  );
+                })}
+                {filteredTemplates.length === 0 && (
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Nenhum modelo encontrado para os filtros atuais.
                   </div>
-                ))}
+                )}
               </div>
+
+              {isAdmin && archivedTemplates.length > 0 && (
+                <details className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <summary className="text-xs font-medium text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                    Modelos padrão ocultados ({archivedTemplates.length})
+                  </summary>
+                  <div className="mt-2 divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                    {archivedTemplates.map((tpl) => (
+                      <div
+                        key={tpl.id}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-slate-50 dark:bg-[#0D1117]"
+                      >
+                        <span className="text-xs text-slate-700 dark:text-slate-300 truncate">
+                          {tpl.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void onRestoreTemplate(tpl.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Restaurar
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
             </div>
           )}
 
@@ -432,58 +805,159 @@ export function DrawerModal({
 
           {mode === 'reference' && (
             <div className="space-y-4">
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchRef}
-                  onChange={(e) => setSearchRef(e.target.value)}
-                  placeholder="Filtrar comando (ex: ^BC, QR, caixa, fonte)..."
-                  className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
+              <div className="flex items-center gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={searchRef}
+                    onChange={(e) => setSearchRef(e.target.value)}
+                    placeholder="Filtrar comando (ex: ^BC, QR, caixa, fonte)..."
+                    className="w-full pl-9 pr-3 py-2 text-sm bg-white dark:bg-[#0D1117] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+                {isAdmin && editingReference === null && (
+                  <button
+                    type="button"
+                    onClick={() => setEditingReference('new')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Nova
+                  </button>
+                )}
               </div>
 
+              {isAdmin && editingReference !== null && (
+                <ReferenceForm
+                  initial={editingReference === 'new' ? null : editingReference}
+                  saving={savingCatalog}
+                  onCancel={() => setEditingReference(null)}
+                  onSubmit={handleSaveReferenceSubmit}
+                />
+              )}
+
               <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
-                {filteredRef.map((item) => (
-                  <div key={item.command} className="p-4 space-y-1.5">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <code className="font-mono text-xs font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                          {item.command}
-                        </code>
-                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
-                          ·
-                        </span>
-                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                          {item.title}
-                        </span>
+                {filteredRef.map((item) => {
+                  const confirming = pendingDeleteId === item.id;
+                  return (
+                    <div key={item.id} className="p-4 space-y-1.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <code className="font-mono text-xs font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                            {item.command}
+                          </code>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
+                            ·
+                          </span>
+                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {item.title}
+                          </span>
+                          {(item.source === 'cloud' || item.source === 'override') && (
+                            <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
+                              {item.source === 'override' ? 'Time' : 'Novo'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onInsertSnippet(item.snippet);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                          >
+                            <Plus className="w-3 h-3" />
+                            Inserir
+                          </button>
+                          {isAdmin &&
+                            (confirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={savingCatalog}
+                                  onClick={() => void handleConfirmDeleteReference(item)}
+                                  className="px-2 py-1 text-[11px] font-medium text-white bg-red-600 hover:bg-red-700 rounded"
+                                >
+                                  Excluir
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteId(null)}
+                                  className="px-1.5 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                                >
+                                  Não
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingReference(item)}
+                                  aria-label={`Editar referência ${item.command}`}
+                                  className="p-1 text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 rounded transition-colors"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setPendingDeleteId(item.id)}
+                                  aria-label={`Excluir referência ${item.command}`}
+                                  className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 rounded transition-colors"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            ))}
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onInsertSnippet(item.snippet);
-                          onClose();
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                      >
-                        <Plus className="w-3 h-3" />
-                        Inserir
-                      </button>
+                      <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.syntax}
+                      </p>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {item.description}
+                      </p>
                     </div>
-                    <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      {item.syntax}
-                    </p>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                      {item.description}
-                    </p>
-                  </div>
-                ))}
+                  );
+                })}
                 {filteredRef.length === 0 && (
                   <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                     Nenhum comando encontrado para "{searchRef}".
                   </div>
                 )}
               </div>
+
+              {isAdmin && archivedReferences.length > 0 && (
+                <details className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <summary className="text-xs font-medium text-slate-600 dark:text-slate-400 cursor-pointer select-none">
+                    Referências padrão ocultadas ({archivedReferences.length})
+                  </summary>
+                  <div className="mt-2 divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                    {archivedReferences.map((item) => (
+                      <div
+                        key={item.id}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-slate-50 dark:bg-[#0D1117]"
+                      >
+                        <span className="text-xs text-slate-700 dark:text-slate-300 truncate">
+                          <code className="font-mono text-blue-700 dark:text-blue-400 mr-1.5">
+                            {item.command}
+                          </code>
+                          {item.title}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void onRestoreReference(item.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Restaurar
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
             </div>
           )}
 
@@ -604,6 +1078,18 @@ export function DrawerModal({
                                 <Link2 className="w-3.5 h-3.5" />
                               )}
                             </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                disabled={savingCatalog}
+                                onClick={() => void handlePromoteDraft(d)}
+                                title="Publicar este rascunho em Modelos para todo o time"
+                                aria-label={`Publicar rascunho ${d.name} em Modelos`}
+                                className="p-1.5 text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 rounded-md transition-colors disabled:opacity-40"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onDeleteDraft(d.id)}

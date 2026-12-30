@@ -1,0 +1,220 @@
+{
+  "entities": {
+    "CatalogTemplate": {
+      "title": "CatalogTemplate",
+      "description": "Shared non-PII ZPL label template managed by verified administrators for the team.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Stable template identifier matching the Firestore document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the label template."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Template category such as WMS, Transporte, Varejo, Logística, Saúde."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Short summary of when to use the template."
+        },
+        "width": {
+          "type": "number",
+          "description": "Label width in the specified unit (1..2000)."
+        },
+        "height": {
+          "type": "number",
+          "description": "Label height in the specified unit (1..2000)."
+        },
+        "unit": {
+          "type": "string",
+          "enum": ["mm", "in", "cm"],
+          "description": "Dimension unit."
+        },
+        "dpmm": {
+          "type": "number",
+          "enum": [6, 8, 12, 24],
+          "description": "Thermal printer density in dots per millimeter."
+        },
+        "zpl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120000,
+          "description": "Full ZPL or Velocity template source code."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "When true, hides a built-in or deprecated template from the active team catalog."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who last saved this document."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "description",
+        "width",
+        "height",
+        "unit",
+        "dpmm",
+        "zpl",
+        "archived",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogReference": {
+      "title": "CatalogReference",
+      "description": "Shared non-PII ZPL command reference snippet managed by verified administrators for the team.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Stable reference identifier matching the Firestore document ID."
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "ZPL command token such as ^BC, ^BX, ^BQ."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Short command title."
+        },
+        "syntax": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Parameter syntax summary."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Usage explanation for the team."
+        },
+        "snippet": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10000,
+          "description": "Ready-to-insert ZPL snippet."
+        },
+        "archived": {
+          "type": "boolean",
+          "description": "When true, hides a built-in or deprecated reference item from the active catalog."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who last saved this document."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "command",
+        "title",
+        "syntax",
+        "description",
+        "snippet",
+        "archived",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "RBAC entry granting catalog maintenance permissions to a verified Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the delegated administrator."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Friendly non-PII note identifying the admin (e.g. Time WMS)."
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the administrator who created this entry."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["uid", "label", "addedByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/templates/{templateId}": {
+      "schema": { "$ref": "#/entities/CatalogTemplate" },
+      "description": "Publicly readable non-PII team catalog of ZPL label templates; writable only by verified admins."
+    },
+    "/references/{refId}": {
+      "schema": { "$ref": "#/entities/CatalogReference" },
+      "description": "Publicly readable non-PII team catalog of ZPL command references; writable only by verified admins."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Delegated admin UID allowlist; readable only by owner or admin, writable only by admin."
+    }
+  }
+}

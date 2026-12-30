@@ -1,0 +1,286 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core reusable helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidCatalogId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 80
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email == 'williane.tads@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (
+          isVerifiedUser()
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    // Entity validators synchronized with firebase-blueprint.json
+    function isValidTemplate(data, templateId) {
+      return data.keys().hasAll([
+          'id',
+          'name',
+          'category',
+          'description',
+          'width',
+          'height',
+          'unit',
+          'dpmm',
+          'zpl',
+          'archived',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'name',
+          'category',
+          'description',
+          'width',
+          'height',
+          'unit',
+          'dpmm',
+          'zpl',
+          'archived',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == templateId
+        && isValidCatalogId(data.id)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 40
+        && data.description is string
+        && data.description.size() <= 400
+        && data.width is number
+        && data.width >= 1
+        && data.width <= 2000
+        && data.height is number
+        && data.height >= 1
+        && data.height <= 2000
+        && data.unit in ['mm', 'in', 'cm']
+        && data.dpmm in [6, 8, 12, 24]
+        && data.zpl is string
+        && data.zpl.size() <= 120000
+        && data.archived is bool
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidReference(data, refId) {
+      return data.keys().hasAll([
+          'id',
+          'command',
+          'title',
+          'syntax',
+          'description',
+          'snippet',
+          'archived',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'command',
+          'title',
+          'syntax',
+          'description',
+          'snippet',
+          'archived',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && data.id == refId
+        && isValidCatalogId(data.id)
+        && data.command is string
+        && data.command.size() >= 1
+        && data.command.size() <= 40
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.syntax is string
+        && data.syntax.size() <= 200
+        && data.description is string
+        && data.description.size() <= 600
+        && data.snippet is string
+        && data.snippet.size() <= 10000
+        && data.archived is bool
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminUser(data, uid) {
+      return data.keys().hasAll(['uid', 'label', 'addedByUid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'label', 'addedByUid', 'createdAt'])
+        && data.uid is string
+        && data.uid == uid
+        && isValidId(data.uid)
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 80
+        && data.addedByUid is string
+        && data.addedByUid.size() >= 1
+        && data.addedByUid.size() <= 128
+        && data.addedByUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdAt is timestamp;
+    }
+
+    // Shared non-PII label templates catalog
+    match /templates/{templateId} {
+      allow get: if isValidCatalogId(templateId);
+      allow list: if request.query.limit <= 200
+        && resource.data.archived in [true, false];
+
+      allow create: if isVerifiedUser()
+        && isValidCatalogId(templateId)
+        && isValidTemplate(incoming(), templateId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidCatalogId(templateId)
+        && isValidTemplate(incoming(), templateId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name',
+          'category',
+          'description',
+          'width',
+          'height',
+          'unit',
+          'dpmm',
+          'zpl',
+          'archived',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow delete: if isVerifiedUser()
+        && isValidCatalogId(templateId)
+        && isAdmin();
+    }
+
+    // Shared non-PII ZPL command reference catalog
+    match /references/{refId} {
+      allow get: if isValidCatalogId(refId);
+      allow list: if request.query.limit <= 200
+        && resource.data.archived in [true, false];
+
+      allow create: if isVerifiedUser()
+        && isValidCatalogId(refId)
+        && isValidReference(incoming(), refId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidCatalogId(refId)
+        && isValidReference(incoming(), refId)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'command',
+          'title',
+          'syntax',
+          'description',
+          'snippet',
+          'archived',
+          'updatedByUid',
+          'updatedAt'
+        ])
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && isAdmin();
+
+      allow delete: if isVerifiedUser()
+        && isValidCatalogId(refId)
+        && isAdmin();
+    }
+
+    // Delegated admin UID allowlist (strictly isolated from public reads)
+    match /admins/{uid} {
+      allow get: if isSignedIn()
+        && isValidId(uid)
+        && (request.auth.uid == uid || isAdmin());
+
+      allow list: if isVerifiedUser()
+        && request.query.limit <= 100
+        && isAdmin();
+
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidAdminUser(incoming(), uid)
+        && incoming().addedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && isAdmin();
+
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidAdminUser(incoming(), uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['label'])
+        && incoming().createdAt == existing().createdAt
+        && incoming().addedByUid == existing().addedByUid
+        && isAdmin();
+
+      allow delete: if isVerifiedUser()
+        && isValidId(uid)
+        && isAdmin();
+    }
+  }
+}

@@ -176,6 +176,8 @@ export interface ZplTemplate {
   unit: Unit;
   dpmm: Dpmm;
   zpl: string;
+  source?: 'builtin' | 'cloud' | 'override';
+  archived?: boolean;
 }
 
 export interface SavedDraft {

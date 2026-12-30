@@ -533,15 +533,19 @@ $!{payload.EpcZeb}
 ];
 
 export interface ZplReferenceItem {
+  id: string;
   command: string;
   title: string;
   syntax: string;
   description: string;
   snippet: string;
+  source?: 'builtin' | 'cloud' | 'override';
+  archived?: boolean;
 }
 
 export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
   {
+    id: 'cmd-xa-xz',
     command: '^XA ... ^XZ',
     title: 'Início e Fim da Etiqueta',
     syntax: '^XA ... ^XZ',
@@ -549,6 +553,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^XA\n^FO40,40^A0N,36,36^FDNova Etiqueta^FS\n^XZ',
   },
   {
+    id: 'cmd-fo',
     command: '^FO',
     title: 'Origem do Campo (Field Origin)',
     syntax: '^FOx,y',
@@ -556,6 +561,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,80^A0N,30,30^FDTexto posicionado^FS',
   },
   {
+    id: 'cmd-a0',
     command: '^A0',
     title: 'Fonte Escalável Padrão',
     syntax: '^A0o,h,w',
@@ -563,6 +569,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,120^A0N,42,36^FDTítulo em Destaque^FS',
   },
   {
+    id: 'cmd-fb',
     command: '^FB',
     title: 'Bloco de Texto com Quebra e Alinhamento',
     syntax: '^FBwidth,maxLines,spacing,just,indent',
@@ -570,6 +577,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,170^A0N,26,24^FB420,3,4,C,0^FDTexto centralizado com quebra automática de linha^FS',
   },
   {
+    id: 'cmd-gb',
     command: '^GB',
     title: 'Retângulo, Linha ou Caixa Preenchida',
     syntax: '^GBw,h,thickness,color,rounding',
@@ -577,6 +585,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,240^GB400,60,3,B,2^FS',
   },
   {
+    id: 'cmd-fr',
     command: '^FR',
     title: 'Inversão de Campo (Field Reverse)',
     syntax: '^FR',
@@ -584,6 +593,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,320^GB320,56,56^FS\n^FO60,334^FR^A0N,30,28^FDTARJA INVERTIDA^FS',
   },
   {
+    id: 'cmd-bc',
     command: '^BC',
     title: 'Código de Barras Code 128',
     syntax: '^BCo,h,printText,above,check,mode',
@@ -591,6 +601,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^BY3,2.5,100\n^FO40,400^BCN,100,Y,N,N^FD123456789012^FS',
   },
   {
+    id: 'cmd-bq',
     command: '^BQ',
     title: 'QR Code',
     syntax: '^BQo,model,magnification',
@@ -598,6 +609,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,530^BQN,2,5^FDQA,https://exemplo.com.br/rastreio^FS',
   },
   {
+    id: 'cmd-be',
     command: '^BE',
     title: 'Código de Barras EAN-13',
     syntax: '^BEo,h,printText,above',
@@ -605,6 +617,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^BY3,2,90\n^FO40,530^BEN,90,Y,N^FD7898357410022^FS',
   },
   {
+    id: 'cmd-bx',
     command: '^BX',
     title: 'DataMatrix (ECC 200)',
     syntax: '^BXo,h,quality',
@@ -612,6 +625,7 @@ export const ZPL_REFERENCE_ITEMS: ZplReferenceItem[] = [
     snippet: '^FO40,530^BXN,6,200^FD(01)07891234567895(10)LOTE01^FS',
   },
   {
+    id: 'cmd-gc-ge',
     command: '^GC / ^GE',
     title: 'Círculo e Elipse',
     syntax: '^GCdiameter,thickness,color',

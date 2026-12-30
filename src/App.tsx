@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { jsPDF } from 'jspdf';
 import {
   Download,
@@ -7,13 +8,38 @@ import {
   RotateCw,
   Sun,
 } from 'lucide-react';
+import { auth, googleProvider } from './firebase';
+import {
+  addDelegatedAdmin,
+  checkUserIsAdmin,
+  fetchAdminsList,
+  fetchCloudReferences,
+  fetchCloudTemplates,
+  mergeReferences,
+  mergeTemplates,
+  removeCloudReference,
+  removeCloudTemplate,
+  removeDelegatedAdmin,
+  restoreCloudReference,
+  restoreCloudTemplate,
+  saveCloudReference,
+  saveCloudTemplate,
+  type AdminUserRecord,
+  type CloudReferenceRecord,
+  type CloudTemplateRecord,
+} from './zpl/catalogService';
 import { DrawerModal, type DrawerMode } from './components/DrawerModal';
 import { LabelPreview } from './components/LabelPreview';
 import { ZplEditor, type LineJumpRequest } from './components/ZplEditor';
 import { formatZpl, parseZplStream } from './zpl/parser';
 import { renderParsedLabel } from './zpl/renderer';
 import { drawDataUrlToCanvas, renderZplWithZebrash } from './zpl/zebrashEngine';
-import { LABEL_PRESETS, ZPL_TEMPLATES } from './zpl/templates';
+import {
+  LABEL_PRESETS,
+  ZPL_REFERENCE_ITEMS,
+  ZPL_TEMPLATES,
+  type ZplReferenceItem,
+} from './zpl/templates';
 import { validateParsedLabel } from './zpl/validator';
 import {
   extractWmsDirectives,
@@ -194,6 +220,195 @@ export default function App() {
   const [labelaryLoading, setLabelaryLoading] = useState<boolean>(false);
   const [labelaryError, setLabelaryError] = useState<string | null>(null);
   const [renderTrigger, setRenderTrigger] = useState<number>(0);
+
+  // Firebase Auth & shared cloud catalog state
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const [admins, setAdmins] = useState<AdminUserRecord[]>([]);
+  const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateRecord[]>([]);
+  const [cloudReferences, setCloudReferences] = useState<CloudReferenceRecord[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState<boolean>(false);
+
+  const loadCloudCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    try {
+      const [tpls, refs] = await Promise.all([
+        fetchCloudTemplates(),
+        fetchCloudReferences(),
+      ]);
+      setCloudTemplates(tpls);
+      setCloudReferences(refs);
+    } catch {
+      // Keep built-in local catalog usable offline or if quota/rules block read
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCloudCatalog();
+  }, [loadCloudCatalog]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        setIsAdmin(false);
+        setAdmins([]);
+        return;
+      }
+      void checkUserIsAdmin(user)
+        .then(async (adminOk) => {
+          setIsAdmin(adminOk);
+          if (adminOk) {
+            try {
+              const list = await fetchAdminsList();
+              setAdmins(list);
+            } catch {
+              setAdmins([]);
+            }
+          } else {
+            setAdmins([]);
+          }
+        })
+        .catch(() => {
+          setIsAdmin(false);
+          setAdmins([]);
+        });
+    });
+    return () => unsub();
+  }, []);
+
+  const mergedCatalogTemplates = useMemo(
+    () => mergeTemplates(ZPL_TEMPLATES, cloudTemplates),
+    [cloudTemplates]
+  );
+
+  const mergedCatalogReferences = useMemo(
+    () => mergeReferences(ZPL_REFERENCE_ITEMS, cloudReferences),
+    [cloudReferences]
+  );
+
+  const handleSignInAdmin = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch {
+      // Popup cancelled or blocked
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleSignOutAdmin = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // Ignore sign-out error
+    }
+  }, []);
+
+  const handleAddAdmin = useCallback(
+    async (uid: string, label: string) => {
+      if (!authUser) throw new Error('Faça login como administrador.');
+      await addDelegatedAdmin(uid, label, authUser.uid);
+      const list = await fetchAdminsList();
+      setAdmins(list);
+    },
+    [authUser]
+  );
+
+  const handleRemoveAdmin = useCallback(async (uid: string) => {
+    await removeDelegatedAdmin(uid);
+    const list = await fetchAdminsList();
+    setAdmins(list);
+  }, []);
+
+  const handleSaveCloudTemplate = useCallback(
+    async (data: {
+      id?: string;
+      name: string;
+      category: string;
+      description: string;
+      width: number;
+      height: number;
+      unit: Unit;
+      dpmm: Dpmm;
+      zpl: string;
+    }) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await saveCloudTemplate(data, authUser.uid);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
+
+  const handleRemoveCloudTemplate = useCallback(
+    async (tpl: ZplTemplate) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await removeCloudTemplate(tpl, authUser.uid);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
+
+  const handleRestoreCloudTemplate = useCallback(
+    async (id: string) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await restoreCloudTemplate(id);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
+
+  const handleSaveCloudReference = useCallback(
+    async (data: {
+      id?: string;
+      command: string;
+      title: string;
+      syntax: string;
+      description: string;
+      snippet: string;
+    }) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await saveCloudReference(data, authUser.uid);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
+
+  const handleRemoveCloudReference = useCallback(
+    async (item: ZplReferenceItem) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await removeCloudReference(item, authUser.uid);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
+
+  const handleRestoreCloudReference = useCallback(
+    async (id: string) => {
+      if (!authUser || !isAdmin) {
+        throw new Error('Permissão de administrador necessária.');
+      }
+      await restoreCloudReference(id);
+      await loadCloudCatalog();
+    },
+    [authUser, isAdmin, loadCloudCatalog]
+  );
 
   // Keep zplRef aligned with latest state so rapid arrow-key nudges never drop updates
   useEffect(() => {
@@ -1642,6 +1857,29 @@ export default function App() {
       <DrawerModal
         mode={drawerMode}
         onClose={() => setDrawerMode(null)}
+        currentZpl={zpl}
+        currentConfig={config}
+        templates={mergedCatalogTemplates.active}
+        archivedTemplates={mergedCatalogTemplates.archived}
+        references={mergedCatalogReferences.active}
+        archivedReferences={mergedCatalogReferences.archived}
+        catalogLoading={catalogLoading}
+        onRefreshCatalog={loadCloudCatalog}
+        authUser={authUser}
+        authReady={authReady}
+        authLoading={authLoading}
+        isAdmin={isAdmin}
+        admins={admins}
+        onSignInAdmin={handleSignInAdmin}
+        onSignOutAdmin={handleSignOutAdmin}
+        onAddAdmin={handleAddAdmin}
+        onRemoveAdmin={handleRemoveAdmin}
+        onSaveTemplate={handleSaveCloudTemplate}
+        onRemoveTemplate={handleRemoveCloudTemplate}
+        onRestoreTemplate={handleRestoreCloudTemplate}
+        onSaveReference={handleSaveCloudReference}
+        onRemoveReference={handleRemoveCloudReference}
+        onRestoreReference={handleRestoreCloudReference}
         onSelectTemplate={handleSelectTemplate}
         onInsertSnippet={handleInsertSnippet}
         drafts={drafts}
